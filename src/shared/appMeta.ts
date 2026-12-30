@@ -6,7 +6,7 @@ export const APP_NAME = 'MuseIsle'
 /** Semantic base version kept in sync with package.json. */
 export const APP_VERSION = '0.1.0'
 /** Semantic package version of this fixed build. */
-export const APP_BUILD_VERSION = '0.1.0-fix.1'
+export const APP_BUILD_VERSION = '0.1.0-fix.2'
 /** Human-facing release name shown on the About page. */
 export const APP_VERSION_LABEL = '0.1.0 修复版'
 
@@ -15,7 +15,7 @@ export const APP_REPO_URL = 'https://github.com/qingxuan1231/museisle-reborn'
 export const APP_RELEASES_URL = `${APP_REPO_URL}/releases`
 export const APP_REPO_LABEL = 'qingxuan1231/museisle-reborn'
 /** Windows installer asset published in GitHub Releases for this build. */
-export const APP_SETUP_ASSET_NAME = 'MuseIsle-Setup-0.1.0-fix.1-x64.exe'
+export const APP_SETUP_ASSET_NAME = 'MuseIsle-Setup-0.1.0-fix.2-x64.exe'
 /** Direct download of the newest release's installer (GitHub "latest release asset" permalink). */
 export const APP_DOWNLOAD_URL = `${APP_REPO_URL}/releases/latest/download/${APP_SETUP_ASSET_NAME}`
 /** Upstream project this fork is based on. */
@@ -59,6 +59,11 @@ export const APP_RELEASE_HIGHLIGHTS: ReleaseHighlight[] = [
     title: '后台恢复不再盖住当前页',
     detail:
       '切到协调者、群聊、记忆、设置等页面或打开弹窗后，后台自动恢复、重载与探测不会再重新挂出 Muse 原生视图覆盖当前页面。'
+  },
+  {
+    title: '更新检查联网修复',
+    detail:
+      '反关联开关 host-resolver-rules 会让 Chromium 把所有外部域名解析为 NOTFOUND，导致更新检查与国内镜像全部报 ERR_NAME_NOT_RESOLVED；更新检查与下载改用 Node 原生网络栈，失败时回退 Chromium 网络栈（可走系统代理）。'
   }
 ]
 

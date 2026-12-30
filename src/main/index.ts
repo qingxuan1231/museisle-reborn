@@ -329,9 +329,27 @@ async function bootstrap(): Promise<void> {
   const updateService = new AppUpdateService({
     currentVersion: app.getVersion(),
     updatesDir: join(userDataDir, 'updates'),
-    // Use Chromium's network stack (honours system proxy / PAC) instead of Node's raw sockets.
-    fetchFn: (url, init) =>
-      net.fetch(url, init as RequestInit) as unknown as Promise<UpdateFetchResponse>,
+    // The anti-linkage `host-resolver-rules` switch above makes Chromium resolve every external
+    // host to NOTFOUND (ERR_NAME_NOT_RESOLVED), so `net.fetch` can never reach GitHub or the
+    // domestic mirrors. Use Node's native fetch (its own resolver) first, then fall back to
+    // Chromium `net.fetch` (which honours the system proxy) when Node cannot connect.
+    fetchFn: async (url, init) => {
+      const requestInit = init as RequestInit
+      try {
+        const response = await fetch(url, requestInit)
+        return response as unknown as UpdateFetchResponse
+      } catch (nodeError) {
+        try {
+          const response = await net.fetch(url, requestInit)
+          return response as unknown as UpdateFetchResponse
+        } catch (electronError) {
+          const nodeMessage = nodeError instanceof Error ? nodeError.message : String(nodeError)
+          const electronMessage =
+            electronError instanceof Error ? electronError.message : String(electronError)
+          throw new Error(`Node fetch: ${nodeMessage}; Chromium net.fetch: ${electronMessage}`)
+        }
+      }
+    },
     openPath: (filePath) => shell.openPath(filePath),
     emitProgress: (progress) => {
       sendToRenderer(IPC_CHANNELS.events.updateProgress, progress)
