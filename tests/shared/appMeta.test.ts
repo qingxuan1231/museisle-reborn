@@ -22,9 +22,9 @@ describe('appMeta About info', () => {
   })
 
   it('exposes a direct download link for the latest release installer asset', () => {
-    expect(APP_SETUP_ASSET_NAME).toBe('MuseIsle-Setup-0.1.0-fix.2-x64.exe')
+    expect(APP_SETUP_ASSET_NAME).toBe('MuseIsle-Setup-0.1.0-fix.1-x64.exe')
     expect(APP_DOWNLOAD_URL).toBe(
-      'https://github.com/qingxuan1231/museisle-reborn/releases/latest/download/MuseIsle-Setup-0.1.0-fix.2-x64.exe'
+      'https://github.com/qingxuan1231/museisle-reborn/releases/latest/download/MuseIsle-Setup-0.1.0-fix.1-x64.exe'
     )
     expect(isAllowedExternalUrl(APP_DOWNLOAD_URL)).toBe(true)
   })
