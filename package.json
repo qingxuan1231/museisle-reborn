@@ -1,9 +1,9 @@
 {
   "name": "museisle",
-  "version": "0.1.0-fix.2",
+  "version": "0.2.0",
   "private": true,
-  "description": "MuseIsle — Muse-only, anti-chain-ban multi-account isolated desktop workstation",
-  "author": "MuseIsle Contributors <noreply@github.com>",
+  "description": "MuseIsle Reborn — Muse-only, anti-chain-ban multi-account isolated desktop workstation (fork of Yu-jq/museisle)",
+  "author": "qingxuan1231 (MuseIsle Reborn), based on MuseIsle by Yu-jq",
   "homepage": "https://github.com/qingxuan1231/museisle-reborn",
   "repository": {
     "type": "git",

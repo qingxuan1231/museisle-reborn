@@ -14,3 +14,4 @@ release
 *.local
 .tmp-screenshots/
 coverage/
+/.idea/

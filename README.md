@@ -1,20 +1,22 @@
 <p align="center">
-  <img src="./docs/assets/hero-banner.png" alt="MuseIsle — Anti-Chain-Ban Multi-Account Desktop Shell for Meta Muse" width="100%" />
+  <img src="./docs/assets/hero-banner.png" alt="MuseIsle Reborn — Anti-Chain-Ban Multi-Account Desktop Shell for Meta Muse" width="100%" />
 </p>
 
-<h1 align="center">MuseIsle</h1>
+<h1 align="center">MuseIsle Reborn</h1>
 
 <p align="center">
   <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a> | <a href="./README.ja.md">日本語</a>
 </p>
 
+> **MuseIsle Reborn** is a community fork of [Yu-jq/museisle](https://github.com/Yu-jq/museisle), maintained at [qingxuan1231/museisle-reborn](https://github.com/qingxuan1231/museisle-reborn). It is not affiliated with or endorsed by Meta, Muse, or the upstream author.
+>
 > A Muse-only, lightweight, anti-chain-ban multi-account Electron desktop workstation with built-in Orchestrator dispatch, collaboration rooms, local Markdown memory, air-gapped private accounts, and a local MCP server for Claude Code & Codex.
 
 ---
 
 ## Overview & Philosophy
 
-**MuseIsle** is purpose-built exclusively for **Meta Muse (`https://muse.ai`)** multi-account workflows. Instead of reverse-engineering private web protocols or maintaining brittle third-party UI clones, MuseIsle renders the official Muse web application directly inside native Electron `WebContentsView` instances while wrapping every account in strict, fail-closed anti-chain-ban isolation.
+**MuseIsle Reborn** is purpose-built exclusively for **Meta Muse (`https://muse.ai`)** multi-account workflows. Instead of reverse-engineering private web protocols or maintaining brittle third-party UI clones, MuseIsle Reborn renders the official Muse web application directly inside native Electron `WebContentsView` instances while wrapping every account in strict, fail-closed anti-chain-ban isolation.
 
 - **Muse-Only Focus**: Zero bloat from multi-platform adapters or unrelated services.
 - **Native Official UI**: Uses Electron `WebContentsView` for authentic `https://muse.ai` rendering, login flows, and live updates.
@@ -24,7 +26,7 @@
 ### Interface Preview
 
 <p align="center">
-  <img src="./docs/assets/workspace-preview.png" alt="MuseIsle Desktop Workspace Preview" width="100%" />
+  <img src="./docs/assets/workspace-preview.png" alt="MuseIsle Reborn Desktop Workspace Preview" width="100%" />
 </p>
 
 ---
@@ -38,7 +40,7 @@ Every Muse account runs in an isolated sandbox designed to prevent cross-account
 1. **Dedicated Session Partitions**: Each account uses its own `persist:muse-<id>` Electron session (isolated cookies, localStorage, IndexedDB, cache, and service workers).
 2. **1:1 Exclusive Proxy Pool & Loopback Auth Bridge**: Static proxies are bound strictly 1-to-1 per account. Upstream `http://`, `https://`, `socks5://`, and `socks5h://` credentials are encrypted with Electron `safeStorage` and bridged through per-account loopback HTTP proxies so upstream credentials are never exposed in Chromium proxy strings or auth popups.
 3. **Fail-Closed Blackhole Guard**: Accounts with `strictProxyOnly` enabled default to the blackhole proxy rule `http://127.0.0.1:9` before a verified proxy is bound—if a proxy fails, is missing, or is quarantined, the account is hard-blocked instead of silently falling back to your local IP.
-4. **Pre-Launch Exit-IP & Collision Gate + Quarantine**: Before loading `https://muse.ai`, MuseIsle probes the proxy's real exit IP and blocks launch if two accounts share the same exit IP. Compromised or flagged proxies can be placed into `quarantined` status to immediately freeze the bound view and prevent reassignment.
+4. **Pre-Launch Exit-IP & Collision Gate + Quarantine**: Before loading `https://muse.ai`, MuseIsle Reborn probes the proxy's real exit IP and blocks launch if two accounts share the same exit IP. Compromised or flagged proxies can be placed into `quarantined` status to immediately freeze the bound view and prevent reassignment.
 5. **Protocol & Popup Leak Prevention**:
    - WebRTC IP handling locked to `disable_non_proxied_udp`
    - Chromium `--disable-quic` and `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1 , EXCLUDE ::1"` applied **before** `app.whenReady()` to stop HTTP/3 UDP and local DNS leaks (if you intentionally run an account with `strictProxyOnly` disabled / direct mode, launch with `MUSEISLE_SKIP_HOST_RESOLVER_RULES=1`)
@@ -88,7 +90,7 @@ All memory is stored transparently as plain Markdown files under `<userData>/mem
 
 ### 7. Local Dual-Mode MCP Server (Claude Code & Codex)
 
-MuseIsle embeds a loopback-only (`127.0.0.1:39391`) Streamable HTTP MCP server so external coding agents like **Claude Code** and **Codex** can collaborate with your Muse team safely:
+MuseIsle Reborn embeds a loopback-only (`127.0.0.1:39391`) Streamable HTTP MCP server so external coding agents like **Claude Code** and **Codex** can collaborate with your Muse team safely:
 
 - **Dual-Mode Routing Policy** (configurable in Settings):
   - `both` *(default)*: Exposes both `delegate_task` (via Orchestrator) and `send_to_muse` (direct to a specific `team` Muse)
@@ -205,14 +207,14 @@ museisle/
 ## Security & Disclaimer
 
 - **Local-First Credentials**: Proxy credentials, Orchestrator API keys, and MCP Bearer tokens are encrypted at rest using OS-backed Electron `safeStorage` and never written in plaintext to config JSON files.
-- **No Cloud Telemetry**: MuseIsle operates strictly locally on your machine; network traffic goes only to `https://muse.ai` (via each account's dedicated proxy), your configured proxy health-check endpoint, and your configured Orchestrator API endpoint.
-- **Compliance Notice**: MuseIsle is an independent desktop workspace utility and is not affiliated with or endorsed by Meta or Muse. Users are solely responsible for complying with Meta Muse's Terms of Service and applicable local laws. Anti-correlation and isolation features are designed to protect account separation and privacy, and cannot guarantee immunity against platform enforcement policies.
+- **No Cloud Telemetry**: MuseIsle Reborn operates strictly locally on your machine; network traffic goes only to `https://muse.ai` (via each account's dedicated proxy), your configured proxy health-check endpoint, and your configured Orchestrator API endpoint.
+- **Compliance Notice**: MuseIsle Reborn is an independent desktop workspace utility and is not affiliated with or endorsed by Meta or Muse. Users are solely responsible for complying with Meta Muse's Terms of Service and applicable local laws. Anti-correlation and isolation features are designed to protect account separation and privacy, and cannot guarantee immunity against platform enforcement policies.
 
 ---
 
 ## License
 
-MIT
+[MIT](./LICENSE) — Copyright (c) 2026 Yu-jq (original MuseIsle project) and qingxuan1231 (MuseIsle Reborn fork modifications). Based on [Yu-jq/museisle](https://github.com/Yu-jq/museisle); not affiliated with or endorsed by Meta, Muse, or the upstream author.
 
 ---
 

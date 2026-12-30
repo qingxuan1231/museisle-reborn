@@ -1674,14 +1674,14 @@ export function SettingsView() {
           {settingsTab === 'about' && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-ink">关于 MuseIsle</h2>
+                <h2 className="text-[16px] font-semibold text-ink">关于 MuseIsle Reborn</h2>
                 <p className="mt-1 text-[12.5px] text-ink-muted">版本信息、本版修复说明与获取更新。</p>
               </div>
 
               <div className="space-y-3 rounded-2xl border border-line bg-surface p-5 shadow-card">
                 <div className="flex flex-wrap items-center gap-2.5">
                   <Info className="size-5 text-accent-500" />
-                  <span className="text-[15px] font-semibold text-ink">MuseIsle</span>
+                  <span className="text-[15px] font-semibold text-ink">MuseIsle Reborn</span>
                   <span className="rounded-full border border-accent-500/30 bg-accent-50 px-2.5 py-0.5 text-[11.5px] font-semibold text-accent-700">
                     {APP_VERSION_LABEL}
                   </span>

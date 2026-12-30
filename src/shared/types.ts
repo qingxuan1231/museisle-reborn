@@ -116,6 +116,12 @@ export interface MuseAccount {
   /** Locally cached Muse avatar media synced from this account's isolated view. */
   avatar?: AccountAvatar | null
   health: AccountHealth
+  /**
+   * Manual sidebar position within the account's visibility group, set by
+   * drag-to-reorder. Absent on pre-reorder accounts; those fall back to
+   * pinned-first + creation order until the group is first reordered.
+   */
+  sortOrder?: number
   lastVerifiedExitIp?: string
   lastVerifiedCountry?: string
   lastLatencyMs?: number

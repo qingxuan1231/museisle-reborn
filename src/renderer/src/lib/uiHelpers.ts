@@ -16,10 +16,18 @@ export interface PartitionedAccounts {
 
 /**
  * Partition accounts into `team` (collaborative) and `standalone` (airgapped) groups.
- * Within each group, pinned accounts appear first, followed by creation time ascending.
+ * Within each group, a manual drag-to-reorder position (`sortOrder`) wins;
+ * accounts that predate manual ordering fall back to pinned-first, then
+ * creation time ascending. Pinning only controls warm keep-alive once a
+ * manual order exists, so a dragged account never snaps back to the top.
  */
 export function partitionAccounts(accounts: MuseAccount[]): PartitionedAccounts {
   const sortFn = (a: MuseAccount, b: MuseAccount): number => {
+    const aOrder = typeof a.sortOrder === 'number' ? a.sortOrder : null
+    const bOrder = typeof b.sortOrder === 'number' ? b.sortOrder : null
+    if (aOrder !== null && bOrder !== null && aOrder !== bOrder) return aOrder - bOrder
+    if (aOrder !== null && bOrder === null) return -1
+    if (aOrder === null && bOrder !== null) return 1
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
     return a.createdAt - b.createdAt
   }

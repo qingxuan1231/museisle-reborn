@@ -144,7 +144,7 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
         pushToast({
           tone: 'success',
           title: '安装程序已启动',
-          detail: '按安装向导完成即可，安装完成后请重新打开 MuseIsle'
+          detail: '按安装向导完成即可，安装完成后请重新打开 MuseIsle Reborn'
         })
       } else {
         setStage('install_failed')
@@ -351,7 +351,7 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
                     <div>
                       <p className="font-medium">安装程序已启动</p>
                       <p className="text-ink-secondary">
-                        请按安装向导完成安装；安装完成后重新打开 MuseIsle 即可使用新版本。
+                        请按安装向导完成安装；安装完成后重新打开 MuseIsle Reborn 即可使用新版本。
                       </p>
                     </div>
                   </div>

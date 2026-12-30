@@ -149,6 +149,29 @@ describe('updateService', () => {
     expect(upToDate.assetName).toBe('MuseIsle-Setup-0.1.0-fix.1-x64.exe')
   })
 
+  it('picks the renamed MuseIsle-Reborn-Setup installer asset', async () => {
+    const fetcher: UpdateFetchFn = async () =>
+      jsonResponse(200, {
+        ...RELEASE,
+        tag_name: 'v0.2.0',
+        assets: [
+          {
+            name: 'MuseIsle-Reborn-Portable-0.2.0-x64.exe',
+            size: 100,
+            browser_download_url: `${REPO}/releases/download/v0.2.0/MuseIsle-Reborn-Portable-0.2.0-x64.exe`
+          },
+          {
+            name: 'MuseIsle-Reborn-Setup-0.2.0-x64.exe',
+            size: 4096,
+            browser_download_url: `${REPO}/releases/download/v0.2.0/MuseIsle-Reborn-Setup-0.2.0-x64.exe`
+          }
+        ]
+      })
+    const result = await create(fetcher, { currentVersion: '0.1.0-fix.2' }).service.check()
+    expect(result.status).toBe('update_available')
+    expect(result.assetName).toBe('MuseIsle-Reborn-Setup-0.2.0-x64.exe')
+  })
+
   it('rejects releases whose installer URL is not on an allowed host', async () => {
     const fetcher: UpdateFetchFn = async () =>
       jsonResponse(200, {

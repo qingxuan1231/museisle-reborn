@@ -1,20 +1,22 @@
 <p align="center">
-  <img src="./docs/assets/hero-banner.png" alt="MuseIsle — Meta Muse 専用アンチ連鎖 BAN マルチアカウントデスクトップワークステーション" width="100%" />
+  <img src="./docs/assets/hero-banner.png" alt="MuseIsle Reborn — Meta Muse 専用アンチ連鎖 BAN マルチアカウントデスクトップワークステーション" width="100%" />
 </p>
 
-<h1 align="center">MuseIsle</h1>
+<h1 align="center">MuseIsle Reborn</h1>
 
 <p align="center">
   <a href="./README.md">English</a> | <a href="./README.zh-CN.md">简体中文</a> | <strong>日本語</strong>
 </p>
 
+> **MuseIsle Reborn** は [Yu-jq/museisle](https://github.com/Yu-jq/museisle) のコミュニティフォークで、[qingxuan1231/museisle-reborn](https://github.com/qingxuan1231/museisle-reborn) にてメンテナンスされています。Meta、Muse 公式、上流作者とは提携・推奨関係にありません。
+>
 > Meta Muse 専用・軽量・連鎖 BAN（アカウント紐付け）対策を備えたマルチアカウント Electron デスクトップワークステーション。純粋なディスパッチ型 Orchestrator、マルチアカウント・グループルーム、ローカル Markdown メモリ＆日記、完全エアギャップ型の `standalone` プライベートモード、および Claude Code / Codex 向けローカルデュアルモード MCP サーバーを内蔵しています。
 
 ---
 
 ## 概要と設計思想
 
-**MuseIsle** は **Meta Muse (`https://muse.ai`)** のマルチアカウント運用と安全な分離に特化して設計されています。非公開プロトコルのリバースエンジニアリングや壊れやすいサードパーティ製クローン UI を作るのではなく、Electron ネイティブの `WebContentsView` 上で公式 Muse Web アプリをそのまま描画しつつ、メインプロセス層で厳格な Fail-Closed（障害時遮断）隔離サンドボックスを提供します。
+**MuseIsle Reborn** は **Meta Muse (`https://muse.ai`)** のマルチアカウント運用と安全な分離に特化して設計されています。非公開プロトコルのリバースエンジニアリングや壊れやすいサードパーティ製クローン UI を作るのではなく、Electron ネイティブの `WebContentsView` 上で公式 Muse Web アプリをそのまま描画しつつ、メインプロセス層で厳格な Fail-Closed（障害時遮断）隔離サンドボックスを提供します。
 
 - **Muse 専用設計**：他プラットフォーム向けアダプタや不要な機能を排した軽量構成。
 - **ネイティブ公式 UI**：Electron `WebContentsView` により `https://muse.ai` の公式 UI・認証フロー・最新アップデートをそのまま利用可能。
@@ -24,7 +26,7 @@
 ### 画面プレビュー
 
 <p align="center">
-  <img src="./docs/assets/workspace-preview.png" alt="MuseIsle デスクトップワークスペースのプレビュー" width="100%" />
+  <img src="./docs/assets/workspace-preview.png" alt="MuseIsle Reborn デスクトップワークスペースのプレビュー" width="100%" />
 </p>
 
 ---
@@ -205,11 +207,11 @@ museisle/
 ## セキュリティと免責事項
 
 - **認証情報のローカル暗号化**：プロキシ認証情報、Orchestrator API キー、MCP Bearer Token はすべて OS 管理の Electron `safeStorage` で暗号化保存され、設定 JSON に平文で書き出されることはありません。
-- **クラウドテレメトリなし**：MuseIsle は完全にローカルで動作します。外部通信は `https://muse.ai`（各アカウント専用プロキシ経由）、設定されたプロキシ検証先、およびユーザーが設定した Orchestrator API エンドポイントに限定されます。
-- **免責事項**：MuseIsle は独立したデスクトップワークスペースツールであり、Meta または Muse の公式製品・提携プロジェクトではありません。Meta Muse の利用規約および適用法令の遵守は利用者ご自身の責任となります。本ツールの隔離・相関低減機能はアカウント分離とプライバシー保護を目的としており、プラットフォーム側の措置に対する完全な免除を保証するものではありません。
+- **クラウドテレメトリなし**：MuseIsle Reborn は完全にローカルで動作します。外部通信は `https://muse.ai`（各アカウント専用プロキシ経由）、設定されたプロキシ検証先、およびユーザーが設定した Orchestrator API エンドポイントに限定されます。
+- **免責事項**：MuseIsle Reborn は独立したデスクトップワークスペースツールであり、Meta または Muse の公式製品・提携プロジェクトではありません。Meta Muse の利用規約および適用法令の遵守は利用者ご自身の責任となります。本ツールの隔離・相関低減機能はアカウント分離とプライバシー保護を目的としており、プラットフォーム側の措置に対する完全な免除を保証するものではありません。
 
 ---
 
 ## ライセンス
 
-MIT
+[MIT](./LICENSE) — Copyright (c) 2026 Yu-jq（オリジナルの MuseIsle プロジェクト）および qingxuan1231（MuseIsle Reborn フォークの変更）。本プロジェクトは [Yu-jq/museisle](https://github.com/Yu-jq/museisle) をベースとしており、Meta、Muse 公式、上流作者とは提携・推奨関係にありません。

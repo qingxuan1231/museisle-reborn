@@ -36,6 +36,7 @@ import {
   partitionAccounts
 } from '@/lib/uiHelpers'
 import { useAppStore } from '@/store/useAppStore'
+import { SortableList } from './SortableList'
 
 interface AccountCardProps {
   account: MuseAccount
@@ -649,6 +650,7 @@ export function Sidebar() {
   const secondaryAccountId = useAppStore((s) => s.secondaryAccountId)
   const splitViewEnabled = useAppStore((s) => s.splitViewEnabled)
   const selectAccount = useAppStore((s) => s.selectAccount)
+  const reorderAccounts = useAppStore((s) => s.reorderAccounts)
   const standaloneCollapsed = useAppStore((s) => s.standaloneCollapsed)
   const toggleStandaloneCollapsed = useAppStore((s) => s.toggleStandaloneCollapsed)
   const openCreateAccountModal = useAppStore((s) => s.openCreateAccountModal)
@@ -678,7 +680,7 @@ export function Sidebar() {
         <div className="no-drag flex items-center gap-2">
           <MuseIsleLogo size={25} className="shrink-0" />
           <span className="font-display text-[14px] font-semibold tracking-[-0.02em] text-ink">
-            MuseIsle
+            MuseIsle Reborn
           </span>
         </div>
 
@@ -808,10 +810,14 @@ export function Sidebar() {
               <span className="text-[10.5px] text-ink-muted">独立代理隔离 · 支持协调者与群聊</span>
             </button>
           ) : (
-            <div className="space-y-0.5">
-              {team.map((account) => (
+            <SortableList
+              items={team}
+              getId={(account) => account.id}
+              itemLabel={(account) => account.name}
+              onReorder={(orderedIds) => void reorderAccounts('team', orderedIds)}
+              className="flex flex-col gap-0.5"
+              renderItem={(account) => (
                 <AccountCard
-                  key={account.id}
                   account={account}
                   proxySlot={account.proxySlotId ? proxyMap.get(account.proxySlotId) : undefined}
                   runtime={runtimeStatus?.accounts[account.id]}
@@ -819,8 +825,8 @@ export function Sidebar() {
                   isSecondary={splitViewEnabled && secondaryAccountId === account.id}
                   onSelect={selectAccount}
                 />
-              ))}
-            </div>
+              )}
+            />
           )}
         </section>
 
@@ -861,10 +867,14 @@ export function Sidebar() {
               {standalone.length === 0 ? (
                 <div className="px-2.5 py-1.5 text-[11.5px] text-ink-faint">暂无独立空间账号</div>
               ) : (
-                <div className="space-y-0.5">
-                  {standalone.map((account) => (
+                <SortableList
+                  items={standalone}
+                  getId={(account) => account.id}
+                  itemLabel={(account) => account.name}
+                  onReorder={(orderedIds) => void reorderAccounts('standalone', orderedIds)}
+                  className="flex flex-col gap-0.5"
+                  renderItem={(account) => (
                     <AccountCard
-                      key={account.id}
                       account={account}
                       proxySlot={
                         account.proxySlotId ? proxyMap.get(account.proxySlotId) : undefined
@@ -874,8 +884,8 @@ export function Sidebar() {
                       isSecondary={splitViewEnabled && secondaryAccountId === account.id}
                       onSelect={selectAccount}
                     />
-                  ))}
-                </div>
+                  )}
+                />
               )}
             </>
           )}

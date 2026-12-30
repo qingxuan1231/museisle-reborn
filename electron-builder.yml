@@ -1,6 +1,6 @@
 appId: com.museisle.desktop
-productName: MuseIsle
-copyright: Copyright © 2026 MuseIsle contributors
+productName: MuseIsle Reborn
+copyright: Copyright © 2026 Yu-jq (MuseIsle) and qingxuan1231 (MuseIsle Reborn)
 directories:
   output: release
   buildResources: build
@@ -22,9 +22,9 @@ win:
     - target: portable
       arch:
         - x64
-  artifactName: ${productName}-Setup-${version}-${arch}.${ext}
+  artifactName: MuseIsle-Reborn-Setup-${version}-${arch}.${ext}
 portable:
-  artifactName: ${productName}-Portable-${version}-${arch}.${ext}
+  artifactName: MuseIsle-Reborn-Portable-${version}-${arch}.${ext}
 nsis:
   oneClick: false
   perMachine: false
@@ -38,9 +38,10 @@ mac:
       arch:
         - arm64
         - x64
-  artifactName: ${productName}-${version}-${arch}.${ext}
+  artifactName: MuseIsle-Reborn-${version}-${arch}.${ext}
 linux:
   icon: build/icon.png
+  maintainer: qingxuan1231 <83945063+qingxuan1231@users.noreply.github.com>
   target:
     - target: AppImage
       arch:
@@ -50,4 +51,4 @@ linux:
         - x64
   category: Development
   executableName: museisle
-  artifactName: ${productName}-${version}-linux-${arch}.${ext}
+  artifactName: MuseIsle-Reborn-${version}-linux-${arch}.${ext}

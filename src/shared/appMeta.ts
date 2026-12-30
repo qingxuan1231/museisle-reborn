@@ -2,20 +2,22 @@
  * Single source of truth for the release naming / About info shown in the renderer and
  * the "获取更新" links (this fork's own GitHub repository).
  */
-export const APP_NAME = 'MuseIsle'
+export const APP_NAME = 'MuseIsle Reborn'
 /** Semantic base version kept in sync with package.json. */
-export const APP_VERSION = '0.1.0'
+export const APP_VERSION = '0.2.0'
 /** Semantic package version of this fixed build. */
-export const APP_BUILD_VERSION = '0.1.0-fix.2'
+export const APP_BUILD_VERSION = '0.2.0'
 /** Human-facing release name shown on the About page. */
-export const APP_VERSION_LABEL = '0.1.0 修复版 2'
+export const APP_VERSION_LABEL = '0.2.0'
 
 /** Our project repository (source of updates). */
 export const APP_REPO_URL = 'https://github.com/qingxuan1231/museisle-reborn'
 export const APP_RELEASES_URL = `${APP_REPO_URL}/releases`
 export const APP_REPO_LABEL = 'qingxuan1231/museisle-reborn'
-/** Windows installer asset published in GitHub Releases for this build. */
-export const APP_SETUP_ASSET_NAME = 'MuseIsle-Setup-0.1.0-fix.2-x64.exe'
+/** Windows installer asset published in GitHub Releases for this build.
+ * The updater also recognises the pre-rename MuseIsle-Setup-* names so
+ * 0.1.0-fix.x installs can upgrade in place. */
+export const APP_SETUP_ASSET_NAME = 'MuseIsle-Reborn-Setup-0.2.0-x64.exe'
 /** Direct download of the newest release's installer (GitHub "latest release asset" permalink). */
 export const APP_DOWNLOAD_URL = `${APP_REPO_URL}/releases/latest/download/${APP_SETUP_ASSET_NAME}`
 /** Upstream project this fork is based on. */
@@ -26,15 +28,25 @@ export const APP_UPSTREAM_LABEL = 'Yu-jq/museisle'
 export const ALLOWED_EXTERNAL_URL_PREFIXES = [APP_REPO_URL, APP_UPSTREAM_URL] as const
 
 export const APP_ABOUT_DESCRIPTION =
-  'MuseIsle 是面向 Muse 的多账号隔离桌面工作站：每个账号使用独立会话分区、独立指纹与独立强制代理出口，避免账号关联连坐。本仓库为社区复刻版（museisle-reborn），在上游 0.1.0 基础上持续修复与优化。'
+  'MuseIsle Reborn 是面向 Muse 的多账号隔离桌面工作站：每个账号使用独立会话分区、独立指纹与独立强制代理出口，避免账号关联连坐。本项目是基于上游 MuseIsle（Yu-jq/museisle）的社区 fork，在上游 0.1.0 基础上持续修复与优化，与 Meta、Muse 官方及上游作者无隶属或背书关系。'
 
 export interface ReleaseHighlight {
   title: string
   detail: string
 }
 
-/** What this fixed build changes compared with upstream 0.1.0. */
+/** What this build changes compared with upstream 0.1.0 / 0.1.0-fix.2. */
 export const APP_RELEASE_HIGHLIGHTS: ReleaseHighlight[] = [
+  {
+    title: '侧边账号拖动排序',
+    detail:
+      '按住账号卡片约 200ms 后拖动即可调整位置：卡片放大悬浮、其余账号弹簧让位、虚线滑动指示器标出落点，松手保存顺序并在重启后保持；协作与独立两组分别排序，手动顺序优先于置顶。'
+  },
+  {
+    title: '正式更名 MuseIsle Reborn',
+    detail:
+      '显示名统一为 MuseIsle Reborn，补齐 MIT LICENSE 与上游出处说明；账号、代理与登录数据目录保持不变，升级不会丢数据，旧版 0.1.0-fix.2 仍保留在 Releases 中可下载回退。'
+  },
   {
     title: '页面刷新与状态恢复',
     detail:
@@ -72,7 +84,7 @@ export const APP_RELEASE_HIGHLIGHTS: ReleaseHighlight[] = [
   }
 ]
 
-export const APP_LICENSE_NOTE = `MIT License · 基于上游 ${APP_UPSTREAM_LABEL} 优化 · 项目仓库 ${APP_REPO_LABEL}`
+export const APP_LICENSE_NOTE = `MIT License（见仓库 LICENSE）· 基于上游 ${APP_UPSTREAM_LABEL} 的 fork · 项目仓库 ${APP_REPO_LABEL}`
 
 /** GitHub release download hosts allowed for the official direct link. */
 export const GITHUB_DOWNLOAD_HOSTS = [

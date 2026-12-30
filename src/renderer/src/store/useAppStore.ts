@@ -190,6 +190,7 @@ export interface AppStoreState {
   refreshAccounts: () => Promise<void>
   createAccount: (input: CreateAccountInput) => Promise<MuseAccount | null>
   updateAccount: (accountId: string, patch: UpdateAccountInput) => Promise<MuseAccount | null>
+  reorderAccounts: (visibility: 'team' | 'standalone', orderedIds: string[]) => Promise<void>
   deleteAccount: (accountId: string) => Promise<void>
   quarantineAccount: (accountId: string, reason?: string) => Promise<void>
   restoreAccount: (accountId: string) => Promise<void>
@@ -821,6 +822,33 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       await get().refreshAccounts()
     }
     return updated
+  },
+
+  reorderAccounts: async (visibility, orderedIds) => {
+    const api = getMuseIsleApi()
+    const previous = get().accounts
+    // Optimistic: stamp the new manual order locally so the drop lands
+    // exactly where the sliding indicator promised, then persist.
+    const orderById = new Map(orderedIds.map((id, index) => [id, index]))
+    set({
+      accounts: previous.map((account) =>
+        account.visibility === visibility && orderById.has(account.id)
+          ? { ...account, sortOrder: orderById.get(account.id)! }
+          : account
+      )
+    })
+    if (!api) return
+    try {
+      const accounts = await api.accounts.reorder(visibility, orderedIds)
+      set({ accounts })
+    } catch (err) {
+      set({ accounts: previous })
+      get().pushToast({
+        tone: 'error',
+        title: '账号排序保存失败',
+        detail: err instanceof Error ? err.message : String(err)
+      })
+    }
   },
 
   deleteAccount: async (accountId) => {

@@ -41,7 +41,8 @@ export const IPC_CHANNELS = {
     networkAudit: 'museisle:accounts:network-audit',
     checkCollision: 'museisle:accounts:check-collision',
     syncAvatar: 'museisle:accounts:sync-avatar',
-    clearAvatar: 'museisle:accounts:clear-avatar'
+    clearAvatar: 'museisle:accounts:clear-avatar',
+    reorder: 'museisle:accounts:reorder'
   },
   proxies: {
     list: 'museisle:proxies:list',
@@ -268,6 +269,8 @@ export interface MuseIsleApi {
       account?: MuseAccount
     }>
     clearAvatar: (accountId: string) => Promise<MuseAccount>
+    /** Persist a manual sidebar order for one visibility group; returns all accounts. */
+    reorder: (visibility: 'team' | 'standalone', orderedIds: string[]) => Promise<MuseAccount[]>
   }
   proxies: {
     list: () => Promise<ProxySlot[]>

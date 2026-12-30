@@ -36,12 +36,17 @@ import { StaggeredTaskScheduler } from './muse/staggeredScheduler'
 import { OrchestratorEngine } from './orchestrator/orchestratorEngine'
 import { RoomEngine } from './rooms/roomEngine'
 import { AppStore } from './store/appStore'
+import { resolveUserDataDir } from './store/userDataDir'
 import { SecretStore } from './store/secretStore'
 import { AppUpdateService, type UpdateFetchResponse } from './updater/updateService'
 
 // -----------------------------------------------------------------------------
 // Anti-Chain-Ban Chromium Switches (MUST run before app.whenReady())
 // -----------------------------------------------------------------------------
+
+// Pin userData to the pre-rename data directory when one exists, so the
+// MuseIsle -> MuseIsle Reborn display rename never orphans accounts/logins.
+app.setPath('userData', resolveUserDataDir(app.getPath('appData'), app.getPath('userData')))
 
 app.commandLine.appendSwitch('disable-quic')
 if (process.env.MUSEISLE_SKIP_HOST_RESOLVER_RULES !== '1') {
@@ -123,7 +128,7 @@ function createMainWindow(theme: ThemeMode): BrowserWindow {
     minWidth: 1080,
     minHeight: 700,
     backgroundColor: getWindowBackgroundColor(theme),
-    title: 'MuseIsle',
+    title: 'MuseIsle Reborn',
     ...(iconPath ? { icon: iconPath } : {}),
     autoHideMenuBar: true,
     show: false,

@@ -167,7 +167,7 @@ export class AppUpdateService {
             /\.exe$/i.test(asset.name)
         )
         const asset =
-          exeAssets.find((item) => /^museisle-setup-.*\.exe$/i.test(item.name)) ??
+          exeAssets.find((item) => /^museisle(-reborn)?-setup-.*\.exe$/i.test(item.name)) ??
           exeAssets.find((item) => /setup.*\.exe$/i.test(item.name)) ??
           exeAssets[0]
 
@@ -179,7 +179,7 @@ export class AppUpdateService {
             currentVersion,
             latestVersion,
             tagName,
-            message: '最新 Release 中没有找到可下载的 Windows 安装包（MuseIsle-Setup-*.exe）。'
+            message: '最新 Release 中没有找到可下载的 Windows 安装包（MuseIsle-Reborn-Setup-*.exe）。'
           }
         }
 
@@ -266,6 +266,8 @@ export class AppUpdateService {
       const normalized = normalizeVersionTag(latestTag)
       const assetNames = Array.from(
         new Set([
+          `MuseIsle-Reborn-Setup-${normalized}-x64.exe`,
+          `MuseIsle-Reborn-Setup-${latestTag}-x64.exe`,
           `MuseIsle-Setup-${normalized}-x64.exe`,
           `MuseIsle-Setup-${latestTag}-x64.exe`,
           APP_SETUP_ASSET_NAME

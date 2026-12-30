@@ -299,7 +299,7 @@ export function MuseViewportHost() {
           <MuseIsleLogo size={56} className="mx-auto drop-shadow-sm" />
           <h2 className="text-[17px] font-semibold text-ink">尚未选择 Muse 账号</h2>
           <p className="text-[13px] leading-relaxed text-ink-secondary">
-            创建并绑定静态代理后，MuseIsle 将在原生隔离视图中加载{' '}
+            创建并绑定静态代理后，MuseIsle Reborn 将在原生隔离视图中加载{' '}
             <code className="rounded border border-line bg-sunken px-1.5 py-0.5 font-mono text-[12px] text-ink">
               https://muse.ai
             </code>

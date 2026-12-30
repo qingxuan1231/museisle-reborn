@@ -55,7 +55,9 @@ const api: MuseIsleApi = {
     networkAudit: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.accounts.networkAudit, accountId),
     checkCollision: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.accounts.checkCollision, accountId),
     syncAvatar: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.accounts.syncAvatar, accountId),
-    clearAvatar: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.accounts.clearAvatar, accountId)
+    clearAvatar: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.accounts.clearAvatar, accountId),
+    reorder: (visibility, orderedIds) =>
+      ipcRenderer.invoke(IPC_CHANNELS.accounts.reorder, visibility, orderedIds)
   },
   proxies: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.proxies.list),

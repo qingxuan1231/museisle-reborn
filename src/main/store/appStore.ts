@@ -613,6 +613,13 @@ export class AppStore {
         strictProxyOnly: input.strictProxyOnly ?? true,
         fingerprint: createDeterministicFingerprint(id, initialFingerprintOverrides),
         health: 'active',
+        sortOrder:
+          Math.max(
+            -1,
+            ...accounts
+              .filter((a) => a.visibility === (input.visibility ?? 'team'))
+              .map((a) => a.sortOrder ?? -1)
+          ) + 1,
         createdAt: now,
         updatedAt: now
       }
@@ -684,6 +691,15 @@ export class AppStore {
         fingerprint: nextFingerprint,
         avatar: patch.avatar === undefined ? prev.avatar : (patch.avatar ?? undefined),
         health: patch.health ?? prev.health,
+        sortOrder:
+          patch.visibility !== undefined && patch.visibility !== prev.visibility
+            ? Math.max(
+                -1,
+                ...accounts
+                  .filter((a) => a.visibility === patch.visibility && a.id !== accountId)
+                  .map((a) => a.sortOrder ?? -1)
+              ) + 1
+            : prev.sortOrder,
         lastVerifiedExitIp:
           patch.lastVerifiedExitIp !== undefined ? patch.lastVerifiedExitIp : prev.lastVerifiedExitIp,
         lastVerifiedCountry:
@@ -711,6 +727,38 @@ export class AppStore {
       }
 
       return updated
+    })
+  }
+
+  /**
+   * Persist a manual sidebar order for one visibility group. The id list must
+   * be exactly that group's current membership — reordering can never move an
+   * account across the team/standalone boundary or drop/duplicate one.
+   */
+  async reorderAccounts(
+    visibility: 'team' | 'standalone',
+    orderedIds: string[]
+  ): Promise<MuseAccount[]> {
+    return this.withLock(() => {
+      const accounts = this.listAccounts()
+      const group = accounts.filter((a) => a.visibility === visibility)
+      const groupIds = new Set(group.map((a) => a.id))
+      if (
+        orderedIds.length !== group.length ||
+        new Set(orderedIds).size !== orderedIds.length ||
+        orderedIds.some((id) => !groupIds.has(id))
+      ) {
+        throw new Error('账号排序列表与当前分组不一致，请刷新后重试')
+      }
+      const orderById = new Map(orderedIds.map((id, index) => [id, index]))
+      const now = Date.now()
+      const next = accounts.map((account) =>
+        account.visibility === visibility
+          ? { ...account, sortOrder: orderById.get(account.id)!, updatedAt: now }
+          : account
+      )
+      writeJsonAtomic(this.accountsPath, next)
+      return next
     })
   }
 

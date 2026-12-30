@@ -1,20 +1,22 @@
 <p align="center">
-  <img src="./docs/assets/hero-banner.png" alt="MuseIsle — 专为 Meta Muse 打造的防连坐多账号桌面工作站" width="100%" />
+  <img src="./docs/assets/hero-banner.png" alt="MuseIsle Reborn — 专为 Meta Muse 打造的防连坐多账号桌面工作站" width="100%" />
 </p>
 
-<h1 align="center">MuseIsle</h1>
+<h1 align="center">MuseIsle Reborn</h1>
 
 <p align="center">
   <a href="./README.md">English</a> | <strong>简体中文</strong> | <a href="./README.ja.md">日本語</a>
 </p>
 
+> **MuseIsle Reborn** 是 [Yu-jq/museisle](https://github.com/Yu-jq/museisle) 的社区 fork，维护于 [qingxuan1231/museisle-reborn](https://github.com/qingxuan1231/museisle-reborn)，与 Meta、Muse 官方及上游作者无隶属或背书关系。
+>
 > 专为 Meta Muse 打造的轻量级、防连坐多账号 Electron 桌面工作站，内置纯调度型编排器（Orchestrator）、多账号群聊室、本地 Markdown 记忆与日记、硬隔离 `standalone` 私人账号模式，以及面向 Claude Code 与 Codex 的本地双模 MCP 服务器。
 
 ---
 
 ## 项目概述与设计理念
 
-**MuseIsle** 专注于 **Meta Muse (`https://muse.ai`)** 的多账号协同与安全隔离场景。与逆向私有协议或魔改第三方壳子的方案不同，MuseIsle 直接在 Electron 原生 `WebContentsView` 中渲染官方 Muse 网页，并在主进程层为每个账号构建严格、Fail-Closed（故障即阻断）的防连坐隔离沙箱。
+**MuseIsle Reborn** 专注于 **Meta Muse (`https://muse.ai`)** 的多账号协同与安全隔离场景。与逆向私有协议或魔改第三方壳子的方案不同，MuseIsle Reborn 直接在 Electron 原生 `WebContentsView` 中渲染官方 Muse 网页，并在主进程层为每个账号构建严格、Fail-Closed（故障即阻断）的防连坐隔离沙箱。
 
 - **纯粹聚焦 Muse**：不堆砌多平台适配代码与冗余依赖，专注做好 Muse 多账号体验。
 - **原生官方界面**：通过 Electron `WebContentsView` 完整呈现 `https://muse.ai` 官方体验与登录流程，自动跟随官方迭代。
@@ -24,7 +26,7 @@
 ### 界面预览
 
 <p align="center">
-  <img src="./docs/assets/workspace-preview.png" alt="MuseIsle 桌面工作区实机预览" width="100%" />
+  <img src="./docs/assets/workspace-preview.png" alt="MuseIsle Reborn 桌面工作区实机预览" width="100%" />
 </p>
 
 ---
@@ -88,7 +90,7 @@
 
 ### 7. 本地双模 MCP 服务器（面向 Claude Code 与 Codex）
 
-MuseIsle 内置仅监听回环地址（`127.0.0.1:39391`）的 Streamable HTTP MCP 服务器，让 **Claude Code**、**Codex** 等外部编码 Agent 安全协作调用你的 Muse 团队：
+MuseIsle Reborn 内置仅监听回环地址（`127.0.0.1:39391`）的 Streamable HTTP MCP 服务器，让 **Claude Code**、**Codex** 等外部编码 Agent 安全协作调用你的 Muse 团队：
 
 - **双模路由策略**（可在设置中实时切换）：
   - `both` *（默认）*：同时暴露 `delegate_task`（交由编排器统筹）与 `send_to_muse`（直连指定 `team` Muse）
@@ -205,14 +207,14 @@ museisle/
 ## 安全与免责声明
 
 - **凭据本地加密**：代理账密、Orchestrator API Key 与 MCP Bearer Token 均通过操作系统级 Electron `safeStorage` 加密存储，绝不以明文落盘至普通配置 JSON。
-- **零云端遥测**：MuseIsle 完全在本地运行，网络请求仅发往 `https://muse.ai`（经由对应账号的独立代理）、你配置的代理出口探测地址以及你自行配置的 Orchestrator API 端点。
-- **合规声明**：MuseIsle 为独立开源桌面工作站工具，与 Meta 或 Muse 官方无任何隶属或背书关系。请使用者自行遵守 Meta Muse 的服务条款及所在地区法律法规。项目提供的隔离与防关联机制旨在增强账号边界保护与隐私隔离，不构成对平台风控策略的绝对免疫保证。
+- **零云端遥测**：MuseIsle Reborn 完全在本地运行，网络请求仅发往 `https://muse.ai`（经由对应账号的独立代理）、你配置的代理出口探测地址以及你自行配置的 Orchestrator API 端点。
+- **合规声明**：MuseIsle Reborn 为独立开源桌面工作站工具，与 Meta 或 Muse 官方无任何隶属或背书关系。请使用者自行遵守 Meta Muse 的服务条款及所在地区法律法规。项目提供的隔离与防关联机制旨在增强账号边界保护与隐私隔离，不构成对平台风控策略的绝对免疫保证。
 
 ---
 
 ## 许可证
 
-MIT
+[MIT](./LICENSE) — Copyright (c) 2026 Yu-jq（原 MuseIsle 项目）与 qingxuan1231（MuseIsle Reborn fork 修改）。本项目基于 [Yu-jq/museisle](https://github.com/Yu-jq/museisle)，与 Meta、Muse 官方及上游作者无隶属或背书关系。
 
 ---
 

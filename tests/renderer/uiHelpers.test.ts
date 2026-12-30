@@ -131,6 +131,15 @@ describe('partitionAccounts', () => {
     expect(result.team.map((a) => a.id)).toEqual(['t1', 't3', 't2'])
     expect(result.standalone.map((a) => a.id)).toEqual(['s1', 's2'])
   })
+
+  it('honours manual drag-to-reorder sortOrder over pinned and creation time', () => {
+    const accounts: MuseAccount[] = [
+      makeAccount({ id: 't1', name: 'A', pinned: true, createdAt: 100, sortOrder: 2 }),
+      makeAccount({ id: 't2', name: 'B', pinned: false, createdAt: 200, sortOrder: 0 }),
+      makeAccount({ id: 't3', name: 'C', pinned: false, createdAt: 300, sortOrder: 1 })
+    ]
+    expect(partitionAccounts(accounts).team.map((a) => a.id)).toEqual(['t2', 't3', 't1'])
+  })
 })
 
 describe('filterAccountsByQuery', () => {

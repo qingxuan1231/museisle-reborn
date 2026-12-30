@@ -387,6 +387,13 @@ export function registerIpcHandlers(deps: IpcHandlerDependencies): () => void {
     return updated
   })
 
+  handle(
+    IPC_CHANNELS.accounts.reorder,
+    async (_event, visibility: 'team' | 'standalone', orderedIds: string[]) => {
+      return await appStore.reorderAccounts(visibility, orderedIds)
+    }
+  )
+
   // ---------------------------------------------------------------------------
   // Proxies
   // ---------------------------------------------------------------------------
