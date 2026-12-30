@@ -249,7 +249,9 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   private readonly preparing = new Map<string, Promise<AccountRuntimeSnapshot>>()
   private readonly recoveryRetries = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly recoveryAttempts = new Map<string, number>()
+  private readonly prewarmTimers = new Set<ReturnType<typeof setTimeout>>()
   private readonly refreshInFlight = new Map<string, Promise<NetworkAuditSnapshot>>()
+  private disposed = false
 
   private splitLayout: SplitViewLayout = {
     enabled: false,
@@ -646,10 +648,15 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     for (const accountId of Array.from(this.views.keys())) {
       await this.destroyAccountView(accountId)
     }
+    const pinnedIds: string[] = []
     for (const account of this.store.listAccounts()) {
       this.clearBlockedState(account.id)
+      if (account.pinned && this.shouldKeepPinnedWarm(account)) {
+        pinnedIds.push(account.id)
+      }
     }
-    for (const accountId of attachedIds) {
+    const rebuildIds = new Set<string>([...attachedIds, ...pinnedIds])
+    for (const accountId of rebuildIds) {
       const account = this.store.getAccount(accountId)
       if (account && account.health !== 'quarantined' && account.health !== 'banned') {
         await this.prepareAccountView(account, true)
@@ -677,6 +684,8 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     if (wasAttached && (wasPrimary || wasSecondary)) {
       await this.prepareAccountView(account, true)
       this.syncAttachedViews()
+    } else if (account.pinned) {
+      await this.warmPinnedAccount(account.id)
     }
     this.emitRuntimeUpdated()
   }
@@ -704,6 +713,56 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     await this.evictWarmPoolIfNeeded()
     this.emitRuntimeUpdated()
     return snapshot
+  }
+
+  /**
+   * 置顶常驻热保活：
+   * - pin 上时立即在后台预热该账号视图，并关闭 Chromium 后台节流，保证切走/隐藏后页面仍保持活跃；
+   * - 取消 pin 时恢复默认节流策略，并允许下一次池溢出按 LRU 回收。
+   */
+  async handleAccountPinnedChanged(accountId: string, pinned: boolean): Promise<void> {
+    const managed = this.views.get(accountId)
+    if (managed && !managed.view.webContents.isDestroyed()) {
+      managed.view.webContents.setBackgroundThrottling?.(!pinned)
+    }
+    if (pinned) {
+      await this.warmPinnedAccount(accountId)
+    } else {
+      await this.evictWarmPoolIfNeeded()
+    }
+    this.emitRuntimeUpdated()
+  }
+
+  /**
+   * 启动时按错峰延迟预热所有已置顶账号，避免重启后常驻热保活失效。
+   * 预热不会把视图挂到窗口上（只驻留内存），不会遮挡当前页面。
+   */
+  async prewarmPinnedAccounts(): Promise<void> {
+    if (this.disposed) return
+    const pinnedAccounts = this.store
+      .listAccounts()
+      .filter(
+        (account) =>
+          account.pinned && this.shouldKeepPinnedWarm(account) && !this.views.has(account.id)
+      )
+    if (pinnedAccounts.length === 0) return
+    const { staggerMinMs, staggerMaxMs } = this.store.getSettings().isolation
+    const minDelay = Math.max(0, staggerMinMs ?? 0)
+    const maxDelay = Math.max(minDelay, staggerMaxMs ?? minDelay)
+    let index = 0
+    for (const account of pinnedAccounts) {
+      const delay = index === 0 ? 0 : Math.round(minDelay + Math.random() * (maxDelay - minDelay))
+      index += 1
+      if (delay <= 0) {
+        await this.warmPinnedAccount(account.id)
+        continue
+      }
+      const timer = setTimeout(() => {
+        this.prewarmTimers.delete(timer)
+        void this.warmPinnedAccount(account.id).catch(() => undefined)
+      }, delay)
+      this.prewarmTimers.add(timer)
+    }
   }
 
   async quarantineAccountProxy(
@@ -1036,6 +1095,11 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true
+    for (const timer of this.prewarmTimers) {
+      clearTimeout(timer)
+    }
+    this.prewarmTimers.clear()
     this.detachAllFromWindow()
     for (const timer of this.recoveryRetries.values()) {
       clearTimeout(timer)
@@ -1128,6 +1192,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       state.liveState !== 'blocked'
     ) {
       managed.lastActiveAt = Date.now()
+      managed.view.webContents.setBackgroundThrottling?.(!account.pinned)
       this.syncAttachedViews()
       const shouldNavigate = loadMuse && (opts?.forceReload || !managed.loadedEntryUrl)
       if (shouldNavigate && !managed.view.webContents.isDestroyed()) {
@@ -1396,6 +1461,9 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       managed.proxyConfigKey = proxyConfigKey
       managed.lastActiveAt = Date.now()
     }
+
+    // Keep pinned accounts unthrottled in the background; unpinned warm views use Chromium defaults.
+    managed.view.webContents.setBackgroundThrottling?.(!account.pinned)
 
     // Attach the view immediately before awaiting `loadURL(MUSE_ENTRY_URL)` so Chromium
     // renders progressively instead of keeping the user stuck on a static placeholder.
@@ -1725,6 +1793,38 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       throw new Error(`Assigned proxy slot ${slot.id} produced an invalid proxy URL`)
     }
     return normalized
+  }
+
+  private shouldKeepPinnedWarm(account: MuseAccount): boolean {
+    if (!account.pinned) return false
+    if (account.health !== 'active') return false
+    if (!account.strictProxyOnly) return true
+    if (!account.proxySlotId) return false
+    const slot = this.store.getProxySlot(account.proxySlotId)
+    return Boolean(slot && slot.status !== 'quarantined' && slot.status !== 'error')
+  }
+
+  private async warmPinnedAccount(accountId: string): Promise<void> {
+    if (this.disposed) return
+    const account = this.store.getAccount(accountId)
+    if (!account || !this.shouldKeepPinnedWarm(account)) return
+    const existing = this.views.get(accountId)
+    if (existing && !existing.view.webContents.isDestroyed()) {
+      existing.view.webContents.setBackgroundThrottling?.(false)
+      existing.lastActiveAt = Date.now()
+      return
+    }
+    try {
+      await this.prepareAccountView(account, true)
+    } catch {
+      return
+    }
+    const managed = this.views.get(accountId)
+    if (managed && !managed.view.webContents.isDestroyed()) {
+      managed.view.webContents.setBackgroundThrottling?.(false)
+    }
+    this.syncAttachedViews()
+    await this.evictWarmPoolIfNeeded()
   }
 
   private async evictWarmPoolIfNeeded(): Promise<void> {

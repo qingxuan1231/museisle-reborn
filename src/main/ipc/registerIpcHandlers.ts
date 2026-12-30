@@ -280,6 +280,8 @@ export function registerIpcHandlers(deps: IpcHandlerDependencies): () => void {
     async (_event, accountId: string, patch: UpdateAccountInput) => {
       const prev = appStore.getAccount(accountId)
       const updated = await appStore.updateAccount(accountId, patch)
+      const pinnedChanged = Boolean(prev && prev.pinned !== updated.pinned)
+      let destroyedForConfig = false
 
       if (prev && prev.visibility !== updated.visibility) {
         await runtime.handleVisibilityChanged(accountId)
@@ -298,6 +300,11 @@ export function registerIpcHandlers(deps: IpcHandlerDependencies): () => void {
       ) {
         await runtime.destroyAccountView(accountId)
         runtime.clearBlockedState(accountId)
+        destroyedForConfig = true
+      }
+
+      if (pinnedChanged || (destroyedForConfig && updated.pinned)) {
+        await runtime.handleAccountPinnedChanged(accountId, updated.pinned)
       }
 
       emitAccountUpdated(updated)

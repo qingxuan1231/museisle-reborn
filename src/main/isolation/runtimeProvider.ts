@@ -47,6 +47,7 @@ export interface WebContentsLike {
   getTitle(): string
   setUserAgent(userAgent: string): void
   setWebRTCIPHandlingPolicy?(policy: string): void
+  setBackgroundThrottling?(allowed: boolean): void
   openDevTools(options?: { mode?: 'right' | 'bottom' | 'undocked' | 'detach' }): void
   close(): void
   executeJavaScript<T = unknown>(code: string, userGesture?: boolean): Promise<T>

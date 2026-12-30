@@ -384,6 +384,7 @@ async function bootstrap(): Promise<void> {
     const win = createMainWindow(appStore.getSettings().theme)
     mainWindow = win
     runtime.attachWindow(win as unknown as BrowserWindowLike)
+    void runtime.prewarmPinnedAccounts().catch(() => undefined)
 
     win.on('closed', () => {
       if (mainWindow === win) {

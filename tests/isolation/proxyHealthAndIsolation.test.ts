@@ -115,6 +115,7 @@ interface CreatedViewRecord {
   view: WebContentsViewLike
   loadedUrls: string[]
   webrtcPolicies: string[]
+  backgroundThrottling: boolean[]
   closed: boolean
   cdp: MockCdpDebugger
   emit: (event: string, ...args: unknown[]) => void
@@ -138,6 +139,7 @@ function createMockHarness() {
     const id = nextWcId++
     const loadedUrls: string[] = []
     const webrtcPolicies: string[] = []
+    const backgroundThrottling: boolean[] = []
     const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
     const cdp = createMockDebugger()
     let destroyed = false
@@ -167,6 +169,9 @@ function createMockHarness() {
       setWebRTCIPHandlingPolicy(policy: string) {
         webrtcPolicies.push(policy)
       },
+      setBackgroundThrottling(allowed: boolean) {
+        backgroundThrottling.push(allowed)
+      },
       openDevTools: () => undefined,
       close() {
         destroyed = true
@@ -195,6 +200,7 @@ function createMockHarness() {
       view,
       loadedUrls,
       webrtcPolicies,
+      backgroundThrottling,
       closed: false,
       cdp,
       emit
@@ -652,6 +658,57 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     expect(ses3.clearedStorage).toBe(true)
     expect(ses3.clearedCache).toBe(true)
     expect(runtime.getAccountRuntimeSnapshot(a3.id).isWarm).toBe(false)
+
+    await runtime.dispose()
+  })
+
+  it('prewarms pinned accounts on startup, disables background throttling, and re-evicts after unpin', async () => {
+    const store = makeStore()
+    await store.updateSettings({ isolation: { warmPoolSize: 1 } as never })
+    const harness = createMockHarness()
+    const bridgeManager = new LocalProxyBridgeManager()
+    vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45557')
+    vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
+
+    const pinnedAcc = await store.createAccount({
+      name: 'Pinned Keepalive',
+      pinned: true,
+      strictProxyOnly: false
+    })
+    const otherAcc = await store.createAccount({
+      name: 'Other',
+      strictProxyOnly: false
+    })
+
+    const runtime = new ElectronIsolatedRuntime({
+      store,
+      bridgeManager,
+      electronDeps: harness.deps,
+      resolveProxyUrl: async () => undefined
+    })
+    runtime.attachWindow(harness.window)
+
+    // Startup prewarm: pinned view is resident in memory, detached, and unthrottled.
+    await runtime.prewarmPinnedAccounts()
+    expect(runtime.getAccountRuntimeSnapshot(pinnedAcc.id).isWarm).toBe(true)
+    expect(runtime.getAccountRuntimeSnapshot(pinnedAcc.id).isAttached).toBe(false)
+    expect(harness.createdViews[0]!.loadedUrls).toContain(MUSE_ENTRY_URL)
+    expect(harness.createdViews[0]!.backgroundThrottling.at(-1)).toBe(false)
+
+    // Activating another account must not evict the pinned warm view even at pool size 1.
+    await runtime.activateAccount(otherAcc.id, { x: 0, y: 0, width: 800, height: 600 })
+    expect(runtime.getAccountRuntimeSnapshot(pinnedAcc.id).isWarm).toBe(true)
+
+    // Unpinning restores throttling and lets the LRU evict it on the next pool trim.
+    await store.updateAccount(pinnedAcc.id, { pinned: false })
+    await runtime.handleAccountPinnedChanged(pinnedAcc.id, false)
+    expect(runtime.getAccountRuntimeSnapshot(pinnedAcc.id).isWarm).toBe(false)
+
+    // Pinning an existing account re-warps it in the background and disables throttling.
+    await store.updateAccount(otherAcc.id, { pinned: true })
+    await runtime.handleAccountPinnedChanged(otherAcc.id, true)
+    expect(runtime.getAccountRuntimeSnapshot(otherAcc.id).isWarm).toBe(true)
+    expect(harness.createdViews[1]!.backgroundThrottling.at(-1)).toBe(false)
 
     await runtime.dispose()
   })
