@@ -1202,3 +1202,221 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     }
   })
 })
+
+describe('ElectronIsolatedRuntime: reload after failure, live status refresh & automatic recovery', () => {
+  const bounds = { x: 0, y: 0, width: 800, height: 600 }
+
+  async function createRecoveryHarness() {
+    const store = makeStore()
+    const harness = createMockHarness()
+    const bridgeManager = new LocalProxyBridgeManager()
+    vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45570')
+    vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
+
+    const { added } = await store.addProxySlots([
+      { creds: { scheme: 'socks5h', host: '127.0.0.1', port: 17891 } }
+    ])
+    const account = await store.createAccount({
+      name: 'Reload Muse',
+      visibility: 'standalone',
+      proxySlotId: added[0]!.id,
+      strictProxyOnly: true
+    })
+
+    const egress = {
+      ok: true,
+      exitIp: '203.0.113.9',
+      country: 'JP',
+      latencyMs: 111,
+      verifyCount: 0
+    }
+
+    const runtime = new ElectronIsolatedRuntime({
+      store,
+      teamPreloadPath: '/mock/museTeamPreload.js',
+      bridgeManager,
+      electronDeps: harness.deps,
+      resolveProxyUrl: async () => 'socks5h://127.0.0.1:17891',
+      verifyEgress: async () => {
+        egress.verifyCount += 1
+        if (!egress.ok) {
+          return {
+            ok: false,
+            error: 'Proxy refused connection',
+            collision: { ok: false as const, reason: 'probe_failed' as const, message: 'Proxy refused connection' }
+          }
+        }
+        return {
+          ok: true,
+          probe: {
+            ok: true,
+            exitIp: egress.exitIp,
+            country: egress.country,
+            latencyMs: egress.latencyMs,
+            checkedAt: Date.now()
+          },
+          collision: { ok: true, exitIp: egress.exitIp }
+        }
+      }
+    })
+    runtime.attachWindow(harness.window)
+    const slotId = added[0]!.id
+    return { store, harness, runtime, account, egress, slotId }
+  }
+
+  it('explicitly re-navigates on reload, never treats the Chromium error page as loaded, and clears error state once a real page commits', async () => {
+    const { harness, runtime, account } = await createRecoveryHarness()
+    await runtime.activateAccount(account.id, bounds)
+    const view = harness.createdViews[0]!
+    expect(view.loadedUrls).toEqual(['about:blank', MUSE_ENTRY_URL])
+
+    // Main-frame tunnel failure → error state (errorCode -111).
+    view.emit('did-fail-load', {}, -111, 'ERR_TUNNEL_CONNECTION_FAILED', MUSE_ENTRY_URL, true)
+    expect(runtime.getAccountRuntimeSnapshot(account.id).liveState).toBe('error')
+
+    // Chromium fires did-finish-load for the error page as well — it must NOT flip back to idle.
+    view.emit('did-finish-load')
+    const afterErrorPage = runtime.getAccountRuntimeSnapshot(account.id)
+    expect(afterErrorPage.liveState).toBe('error')
+    expect(afterErrorPage.network.lastError).toBe('ERR_TUNNEL_CONNECTION_FAILED')
+
+    // Refresh button explicitly calls loadURL (not webContents.reload(), which is unreliable on error pages).
+    await runtime.reloadAccount(account.id)
+    expect(view.loadedUrls.some((u) => u.startsWith('reload:'))).toBe(false)
+    expect(view.loadedUrls.filter((u) => u === MUSE_ENTRY_URL).length).toBe(2)
+
+    // A committed navigation (did-navigate) clears the stale error and returns to idle.
+    view.emit('did-navigate', {}, MUSE_ENTRY_URL)
+    view.emit('did-finish-load')
+    const recovered = runtime.getAccountRuntimeSnapshot(account.id)
+    expect(recovered.liveState).toBe('idle')
+    expect(recovered.network.lastError).toBeUndefined()
+
+    await runtime.dispose()
+  })
+
+  it('re-prepares the session proxy and forces a fresh navigation when reloading after a Fail-Closed bridge crash', async () => {
+    const { harness, runtime, account, egress } = await createRecoveryHarness()
+    await runtime.activateAccount(account.id, bounds)
+    const view = harness.createdViews[0]!
+    expect(view.loadedUrls.filter((u) => u === MUSE_ENTRY_URL).length).toBe(1)
+
+    // Simulate a proxy outage: bridge crashes → Fail-Closed blackhole proxy is applied.
+    egress.ok = false
+    await (
+      runtime as unknown as { handleBridgeCrash(id: string, err: Error): Promise<void> }
+    ).handleBridgeCrash(account.id, new Error('simulated bridge crash'))
+    const blocked = runtime.getAccountRuntimeSnapshot(account.id)
+    expect(blocked.liveState).toBe('blocked')
+    expect(blocked.network.proxyStatus).toBe('blocked_fail_closed')
+
+    // Reload while the proxy is still down → stays Fail-Closed.
+    await runtime.reloadAccount(account.id)
+    expect(runtime.getAccountRuntimeSnapshot(account.id).network.proxyStatus).toBe('blocked_fail_closed')
+
+    // Proxy recovers → reload must rebuild the session proxy AND navigate again even though
+    // the view had previously loaded the entry URL.
+    egress.ok = true
+    await runtime.reloadAccount(account.id)
+    const recovered = runtime.getAccountRuntimeSnapshot(account.id)
+    expect(recovered.liveState).toBe('idle')
+    expect(recovered.network.proxyStatus).toBe('connected')
+    expect(view.loadedUrls.filter((u) => u === MUSE_ENTRY_URL).length).toBe(2)
+    const ses = harness.sessions.get(getAccountPartition(account.id))!
+    expect(ses.proxyCalls[ses.proxyCalls.length - 1]?.proxyRules).toBe('http://127.0.0.1:45570')
+
+    await runtime.dispose()
+  })
+
+  it('refreshAccountStatus probes live egress, persists fresh exit IP / latency, and reports real failures', async () => {
+    const { store, runtime, account, egress, slotId } = await createRecoveryHarness()
+    await runtime.activateAccount(account.id, bounds)
+    expect(runtime.getAccountRuntimeSnapshot(account.id).network.latencyMs).toBe(111)
+
+    // Live probe returns a fresh exit IP / latency and updates runtime + account + proxy slot.
+    egress.exitIp = '203.0.113.77'
+    egress.latencyMs = 222
+    const refreshed = await runtime.refreshAccountStatus(account.id)
+    expect(refreshed.proxyStatus).toBe('connected')
+    expect(refreshed.verifiedExitIp).toBe('203.0.113.77')
+    expect(refreshed.verifiedCountry).toBe('JP')
+    expect(refreshed.latencyMs).toBe(222)
+    expect(store.getAccount(account.id)?.lastVerifiedExitIp).toBe('203.0.113.77')
+    expect(store.getAccount(account.id)?.lastLatencyMs).toBe(222)
+    expect(store.getProxySlot(slotId)?.lastLatencyMs).toBe(222)
+
+    // Proxy down: probe failure surfaces as `proxyStatus: 'error'` with the real reason (no stale "healthy").
+    egress.ok = false
+    const failed = await runtime.refreshAccountStatus(account.id)
+    expect(failed.proxyStatus).toBe('error')
+    expect(failed.lastError).toContain('Proxy refused connection')
+    expect(runtime.getAccountRuntimeSnapshot(account.id).liveState).toBe('error')
+
+    // Proxy back: a live refresh recovers status and heals the broken view automatically.
+    egress.ok = true
+    const healed = await runtime.refreshAccountStatus(account.id)
+    expect(healed.proxyStatus).toBe('connected')
+    expect(healed.lastError).toBeUndefined()
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      if (runtime.getAccountRuntimeSnapshot(account.id).liveState === 'idle') break
+    }
+    const finalSnap = runtime.getAccountRuntimeSnapshot(account.id)
+    expect(finalSnap.liveState).toBe('idle')
+
+    await runtime.dispose()
+  })
+
+  it('keeps native views detached after hideAll even when background recovery/reload re-prepares the account', async () => {
+    const { harness, runtime, account, egress } = await createRecoveryHarness()
+    await runtime.activateAccount(account.id, bounds)
+    expect(harness.attachedViews.size).toBe(1)
+
+    // User switches to another route / opens an overlay → renderer hides all native views.
+    await runtime.hideAll()
+    expect(harness.attachedViews.size).toBe(0)
+
+    // Background recovery (bridge crash → retry → re-prepare + reload) must never re-attach the
+    // native Muse view on top of the page the user is currently looking at.
+    await (
+      runtime as unknown as { handleBridgeCrash(id: string, err: Error): Promise<void> }
+    ).handleBridgeCrash(account.id, new Error('background bridge crash'))
+    expect(harness.attachedViews.size).toBe(0)
+    egress.ok = true
+    await runtime.reloadAccount(account.id)
+    expect(runtime.getAccountRuntimeSnapshot(account.id).liveState).toBe('idle')
+    expect(harness.attachedViews.size).toBe(0)
+
+    // Returning to the Muse route explicitly activates and re-attaches the view.
+    await runtime.activateAccount(account.id, bounds)
+    expect(harness.attachedViews.size).toBe(1)
+
+    await runtime.dispose()
+  })
+
+  it('auto-retries load failures with backoff and reloads the page once the proxy is reachable again', async () => {
+    vi.useFakeTimers()
+    try {
+      const { harness, runtime, account } = await createRecoveryHarness()
+      await runtime.activateAccount(account.id, bounds)
+      const view = harness.createdViews[0]!
+      expect(view.loadedUrls.filter((u) => u === MUSE_ENTRY_URL).length).toBe(1)
+
+      // Network drop detected via main-frame load failure → retry scheduled with 3s base backoff.
+      view.emit('did-fail-load', {}, -111, 'ERR_TUNNEL_CONNECTION_FAILED', MUSE_ENTRY_URL, true)
+      expect(runtime.getAccountRuntimeSnapshot(account.id).liveState).toBe('error')
+      expect(view.loadedUrls.filter((u) => u === MUSE_ENTRY_URL).length).toBe(1)
+
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(view.loadedUrls.filter((u) => u === MUSE_ENTRY_URL).length).toBe(1)
+
+      await vi.advanceTimersByTimeAsync(2_500)
+      expect(view.loadedUrls.filter((u) => u === MUSE_ENTRY_URL).length).toBe(2)
+      expect(runtime.getAccountRuntimeSnapshot(account.id).liveState).toBe('idle')
+
+      await runtime.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})

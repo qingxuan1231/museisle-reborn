@@ -16,7 +16,7 @@
 
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, BrowserWindow, nativeTheme, protocol, safeStorage, shell } from 'electron'
+import { app, BrowserWindow, nativeTheme, net, protocol, safeStorage, shell } from 'electron'
 import { IPC_CHANNELS } from '@shared/ipc'
 import type { MuseAccount, RuntimeStatusSnapshot, TaskRecord, ThemeMode } from '@shared/types'
 import { registerIpcHandlers } from './ipc/registerIpcHandlers'
@@ -37,6 +37,7 @@ import { OrchestratorEngine } from './orchestrator/orchestratorEngine'
 import { RoomEngine } from './rooms/roomEngine'
 import { AppStore } from './store/appStore'
 import { SecretStore } from './store/secretStore'
+import { AppUpdateService, type UpdateFetchResponse } from './updater/updateService'
 
 // -----------------------------------------------------------------------------
 // Anti-Chain-Ban Chromium Switches (MUST run before app.whenReady())
@@ -325,6 +326,18 @@ async function bootstrap(): Promise<void> {
   })
   mcpServerRef = mcpServer
 
+  const updateService = new AppUpdateService({
+    currentVersion: app.getVersion(),
+    updatesDir: join(userDataDir, 'updates'),
+    // Use Chromium's network stack (honours system proxy / PAC) instead of Node's raw sockets.
+    fetchFn: (url, init) =>
+      net.fetch(url, init as RequestInit) as unknown as Promise<UpdateFetchResponse>,
+    openPath: (filePath) => shell.openPath(filePath),
+    emitProgress: (progress) => {
+      sendToRenderer(IPC_CHANNELS.events.updateProgress, progress)
+    }
+  })
+
   const unregisterIpc = registerIpcHandlers({
     appStore,
     secretStore,
@@ -337,6 +350,7 @@ async function bootstrap(): Promise<void> {
     diarySummarizer,
     roomEngine,
     mcpServer,
+    updateService,
     getRuntimeStatus: getEnrichedRuntimeStatus,
     emitRuntimeUpdated,
     emitAccountUpdated,
@@ -387,6 +401,7 @@ async function bootstrap(): Promise<void> {
 
   disposeServices = async () => {
     unregisterIpc()
+    updateService.cancel()
     avatarService.dispose()
     await mcpServer.stop().catch(() => undefined)
     scheduler.dispose()

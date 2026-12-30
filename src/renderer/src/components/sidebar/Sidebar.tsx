@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   BookOpen,
   Check,
@@ -29,6 +30,7 @@ import { MuseAvatar, MuseIsleLogo } from '@/components/common/BrandIcons'
 import { cn } from '@/lib/cn'
 import { getMuseIsleApi } from '@/lib/ipcClient'
 import {
+  computeMenuPosition,
   formatProxyBadge,
   getLiveStateMeta,
   partitionAccounts
@@ -63,10 +65,17 @@ function AccountCard({
   const pushToast = useAppStore((s) => s.pushToast)
 
   const [menuOpen, setMenuOpen] = useState(false)
+  const [menuAnchor, setMenuAnchor] = useState<
+    { left: number; top: number; right: number; bottom: number; align: 'left' | 'right' } | null
+  >(null)
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number; maxHeight: number } | null>(
+    null
+  )
   const [editingNote, setEditingNote] = useState(false)
   const [draftNote, setDraftNote] = useState(account.roleNote)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
+  const menuTriggerRef = useRef<HTMLButtonElement>(null)
   const noteInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -85,25 +94,78 @@ function AccountCard({
     }
   }, [editingNote])
 
+  const closeMenu = () => {
+    setMenuOpen(false)
+    setMenuAnchor(null)
+    setMenuPos(null)
+    setConfirmDelete(false)
+  }
+
+  const openMenuFromRect = (rect: {
+    left: number
+    top: number
+    right: number
+    bottom: number
+  }, align: 'left' | 'right') => {
+    setConfirmDelete(false)
+    // Copy fields explicitly: DOMRect's left/top/right/bottom are prototype getters and are
+    // lost when using object spread on a DOMRect from getBoundingClientRect().
+    setMenuAnchor({
+      left: rect.left,
+      top: rect.top,
+      right: rect.right,
+      bottom: rect.bottom,
+      align
+    })
+    setMenuPos(null)
+    setMenuOpen(true)
+  }
+
+  const openMenuAtPoint = (x: number, y: number) => {
+    openMenuFromRect({ left: x, top: y, right: x, bottom: y }, 'left')
+  }
+
+  // Position the floating menu inside the viewport (flip above / clamp / internal scroll)
+  // AFTER measuring it, so it is never clipped by the sidebar scroll area or window edge.
+  useLayoutEffect(() => {
+    if (!menuOpen || !menuAnchor) return
+    const el = menuRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const next = computeMenuPosition(
+      menuAnchor,
+      { width: rect.width || 224, height: el.scrollHeight || rect.height },
+      { width: window.innerWidth, height: window.innerHeight },
+      { align: menuAnchor.align, gap: menuAnchor.align === 'left' ? 2 : 6 }
+    )
+    setMenuPos(next)
+  }, [menuOpen, menuAnchor, account.health, account.avatar, confirmDelete])
+
   useEffect(() => {
     if (!menuOpen) return
     const handleOutside = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuOpen(false)
-        setConfirmDelete(false)
-      }
+      const target = e.target as Node | null
+      if (target && menuRef.current?.contains(target)) return
+      if (target && menuTriggerRef.current?.contains(target)) return
+      closeMenu()
     }
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setMenuOpen(false)
-        setConfirmDelete(false)
-      }
+      if (e.key === 'Escape') closeMenu()
+    }
+    const handleViewportChange = (e: Event) => {
+      // Scrolling inside the menu itself must not dismiss it.
+      if (e.target instanceof Node && menuRef.current?.contains(e.target)) return
+      closeMenu()
     }
     window.addEventListener('mousedown', handleOutside)
     window.addEventListener('keydown', handleEsc)
+    window.addEventListener('resize', handleViewportChange)
+    window.addEventListener('scroll', handleViewportChange, true)
     return () => {
       window.removeEventListener('mousedown', handleOutside)
       window.removeEventListener('keydown', handleEsc)
+      window.removeEventListener('resize', handleViewportChange)
+      window.removeEventListener('scroll', handleViewportChange, true)
     }
   }, [menuOpen])
 
@@ -120,19 +182,22 @@ function AccountCard({
   }
 
   const runNetworkAudit = async () => {
-    setMenuOpen(false)
+    closeMenu()
     const api = getMuseIsleApi()
     if (!api) return
     try {
+      // Live probe: refreshes exit IP / latency / proxy health (and heals a broken page view).
       const audit = await api.accounts.networkAudit(account.id)
+      const ok = audit.proxyStatus === 'connected' || audit.proxyStatus === 'direct'
       pushToast({
-        tone: audit.proxyStatus === 'connected' ? 'success' : 'warning',
-        title: `网络体检 · ${account.name}`,
-        detail: audit.verifiedExitIp
-          ? `出口 ${audit.verifiedExitIp} (${audit.verifiedCountry ?? '--'})${
-              audit.relayActive ? ` · 经中转 ${audit.relayEndpoint ?? '已启用'}` : ''
-            } · WebRTC/QUIC/DNS 防泄漏已就绪`
-          : audit.lastError || `状态：${audit.proxyStatus}`
+        tone: ok ? 'success' : 'warning',
+        title: `${ok ? '刷新状态与体检' : '状态刷新异常'} · ${account.name}`,
+        detail:
+          ok && audit.verifiedExitIp
+            ? `出口 ${audit.verifiedExitIp} (${audit.verifiedCountry ?? '--'}) · 延迟 ${audit.latencyMs ?? '--'}ms${
+                audit.relayActive ? ` · 经中转 ${audit.relayEndpoint ?? '已启用'}` : ''
+              } · WebRTC/QUIC/DNS 防泄漏已就绪`
+            : audit.lastError || `状态：${audit.proxyStatus}`
       })
     } catch (err) {
       pushToast({
@@ -144,7 +209,7 @@ function AccountCard({
   }
 
   const syncAvatar = async () => {
-    setMenuOpen(false)
+    closeMenu()
     const api = getMuseIsleApi()
     if (!api) return
     try {
@@ -177,7 +242,7 @@ function AccountCard({
   }
 
   const clearAvatar = async () => {
-    setMenuOpen(false)
+    closeMenu()
     const api = getMuseIsleApi()
     if (!api) return
     try {
@@ -200,7 +265,8 @@ function AccountCard({
       className="group relative"
       onContextMenu={(e) => {
         e.preventDefault()
-        setMenuOpen(true)
+        e.stopPropagation()
+        openMenuAtPoint(e.clientX, e.clientY)
       }}
     >
       <div
@@ -378,12 +444,18 @@ function AccountCard({
           </button>
 
           <button
+            ref={menuTriggerRef}
             type="button"
             aria-label={`${account.name} 操作菜单`}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
             onClick={(e) => {
               e.stopPropagation()
-              setMenuOpen((v) => !v)
-              setConfirmDelete(false)
+              if (menuOpen) {
+                closeMenu()
+              } else {
+                openMenuFromRect(e.currentTarget.getBoundingClientRect(), 'right')
+              }
             }}
             className={cn(
               'press-icon grid size-6 place-items-center rounded-[6px] text-ink-muted hover:bg-active hover:text-ink',
@@ -395,147 +467,173 @@ function AccountCard({
         </div>
       )}
 
-      {/* Context / Action Popover */}
-      {menuOpen && (
-        <div
-          ref={menuRef}
-          className="animate-pop-in absolute top-8 right-1.5 z-50 w-52 rounded-xl border border-line-strong bg-surface/95 p-1 shadow-pop backdrop-blur-xl"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            onClick={() => {
-              setMenuOpen(false)
-              openEditAccountModal(account.id)
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
-          >
-            <Pencil className="size-3.5 text-ink-secondary" />
-            编辑信息与身份备注
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setMenuOpen(false)
-              openVisibilityModal(account.id, isStandalone ? 'team' : 'standalone')
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
-          >
-            {isStandalone ? (
-              <Users className="size-3.5 text-ink-secondary" />
-            ) : (
-              <Lock className="size-3.5 text-ink-secondary" />
-            )}
-            {isStandalone ? '转为协作团队模式' : '切换为独立不可见'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setMenuOpen(false)
-              void updateAccount(account.id, { pinned: !account.pinned })
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
-          >
-            {account.pinned ? (
-              <PinOff className="size-3.5 text-ink-secondary" />
-            ) : (
-              <Pin className="size-3.5 text-ink-secondary" />
-            )}
-            {account.pinned ? '取消置顶保活' : '置顶常驻热保活 (Pin)'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setMenuOpen(false)
-              void setSecondaryAccount(isSecondary ? null : account.id)
-            }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
-          >
-            <Columns2 className="size-3.5 text-ink-secondary" />
-            {isSecondary ? '移出双屏右侧' : '设为双屏右侧视图'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void runNetworkAudit()}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
-          >
-            <ShieldCheck className="size-3.5 text-status-online-ink" />
-            防泄漏与网络体检
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void syncAvatar()}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
-          >
-            <RefreshCw className="size-3.5 text-ink-secondary" />
-            刷新同步 Muse 头像
-          </button>
-
-          {account.avatar && (
-            <button
-              type="button"
-              onClick={() => void clearAvatar()}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink-secondary hover:bg-hover hover:text-ink"
-            >
-              <Sparkles className="size-3.5 text-ink-muted" />
-              清除缓存恢复默认图标
-            </button>
-          )}
-
-          <div className="my-1 border-t border-line" />
-
-          {account.health === 'quarantined' ? (
-            <button
-              type="button"
-              onClick={() => {
-                setMenuOpen(false)
-                void restoreAccount(account.id)
-              }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-status-online-ink hover:bg-hover"
-            >
-              <RotateCcw className="size-3.5" />
-              解除隔离并恢复账号
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setMenuOpen(false)
-                void quarantineAccount(account.id)
-              }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-status-attention-ink hover:bg-hover"
-            >
-              <ShieldAlert className="size-3.5" />
-              标记异常并隔离代理
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              if (!confirmDelete) {
-                setConfirmDelete(true)
-                return
-              }
-              setMenuOpen(false)
-              setConfirmDelete(false)
-              void deleteAccount(account.id)
+      {/* Context / Action Menu — rendered in a body portal so the sidebar scroll container
+          and window edges can never clip it; auto-flips above the anchor / scrolls internally. */}
+      {menuOpen &&
+        menuAnchor &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            style={{
+              left: menuPos ? menuPos.left : -9999,
+              top: menuPos ? menuPos.top : 0,
+              maxHeight: menuPos ? menuPos.maxHeight : undefined
             }}
             className={cn(
-              'flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-status-error-ink',
-              confirmDelete ? 'bg-status-error/15 font-medium' : 'hover:bg-status-error/10'
+              'fixed z-[80] w-56 overflow-y-auto rounded-xl border border-line-strong bg-surface/95 p-1 shadow-pop backdrop-blur-xl',
+              menuPos ? 'animate-pop-in' : 'pointer-events-none opacity-0'
             )}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+            }}
           >
-            <Trash2 className="size-3.5" />
-            {confirmDelete ? '再次点击确认永久删除' : '删除账号与分区'}
-          </button>
-        </div>
-      )}
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                openEditAccountModal(account.id)
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
+            >
+              <Pencil className="size-3.5 text-ink-secondary" />
+              编辑信息与身份备注
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                openVisibilityModal(account.id, isStandalone ? 'team' : 'standalone')
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
+            >
+              {isStandalone ? (
+                <Users className="size-3.5 text-ink-secondary" />
+              ) : (
+                <Lock className="size-3.5 text-ink-secondary" />
+              )}
+              {isStandalone ? '转为协作团队模式' : '切换为独立不可见'}
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                void updateAccount(account.id, { pinned: !account.pinned })
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
+            >
+              {account.pinned ? (
+                <PinOff className="size-3.5 text-ink-secondary" />
+              ) : (
+                <Pin className="size-3.5 text-ink-secondary" />
+              )}
+              {account.pinned ? '取消置顶保活' : '置顶常驻热保活 (Pin)'}
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu()
+                void setSecondaryAccount(isSecondary ? null : account.id)
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
+            >
+              <Columns2 className="size-3.5 text-ink-secondary" />
+              {isSecondary ? '移出双屏右侧' : '设为双屏右侧视图'}
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => void runNetworkAudit()}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
+            >
+              <ShieldCheck className="size-3.5 text-status-online-ink" />
+              刷新状态与防泄漏体检
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => void syncAvatar()}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink hover:bg-hover"
+            >
+              <RefreshCw className="size-3.5 text-ink-secondary" />
+              刷新同步 Muse 头像
+            </button>
+
+            {account.avatar && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => void clearAvatar()}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-ink-secondary hover:bg-hover hover:text-ink"
+              >
+                <Sparkles className="size-3.5 text-ink-muted" />
+                清除缓存恢复默认图标
+              </button>
+            )}
+
+            <div className="my-1 border-t border-line" />
+
+            {account.health === 'quarantined' ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  closeMenu()
+                  void restoreAccount(account.id)
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-status-online-ink hover:bg-hover"
+              >
+                <RotateCcw className="size-3.5" />
+                解除隔离并恢复账号
+              </button>
+            ) : (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  closeMenu()
+                  void quarantineAccount(account.id)
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-status-attention-ink hover:bg-hover"
+              >
+                <ShieldAlert className="size-3.5" />
+                标记异常并隔离代理
+              </button>
+            )}
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                if (!confirmDelete) {
+                  setConfirmDelete(true)
+                  return
+                }
+                closeMenu()
+                void deleteAccount(account.id)
+              }}
+              className={cn(
+                'flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-status-error-ink',
+                confirmDelete ? 'bg-status-error/15 font-medium' : 'hover:bg-status-error/10'
+              )}
+            >
+              <Trash2 className="size-3.5" />
+              {confirmDelete ? '再次点击确认永久删除' : '删除账号与分区'}
+            </button>
+          </div>,
+          document.body
+        )}
     </div>
   )
 }

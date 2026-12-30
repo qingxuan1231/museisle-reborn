@@ -109,6 +109,21 @@ interface ManagedAccountView {
   lastActiveAt: number
 }
 
+interface PrepareAccountOptions {
+  /** Navigate to the Muse entry URL even when the view had already loaded it before. */
+  forceReload?: boolean
+  /** Bypass the warm-view fast path (used by explicit reload / recovery retries). */
+  skipFastPath?: boolean
+}
+
+const RECOVERY_RETRY_BASE_MS = 3_000
+const RECOVERY_RETRY_MAX_MS = 30_000
+
+/** Only http(s) URLs represent a real loaded page (ignore about:blank / chrome-error://). */
+function isWebUrl(url: string | undefined): url is string {
+  return Boolean(url && /^https?:\/\//i.test(url))
+}
+
 function buildManagedProxyKey(
   account: MuseAccount,
   slot?: ProxySlot,
@@ -183,6 +198,29 @@ function createInitialAccountState(account?: MuseAccount): AccountRuntimeState {
   }
 }
 
+/**
+ * Pick the freshest exit-IP / country / latency between the live runtime state and the
+ * persisted account record (e.g. after a probe from the proxy pool updates the account).
+ */
+function pickFreshEgress(
+  account: MuseAccount | undefined,
+  state: AccountRuntimeState
+): { verifiedExitIp?: string; verifiedCountry?: string; latencyMs?: number } {
+  const accountFresh = (account?.lastVerifiedAt ?? 0) > state.checkedAt
+  if (accountFresh) {
+    return {
+      verifiedExitIp: account?.lastVerifiedExitIp ?? state.verifiedExitIp,
+      verifiedCountry: account?.lastVerifiedCountry ?? state.verifiedCountry,
+      latencyMs: account?.lastLatencyMs ?? state.latencyMs
+    }
+  }
+  return {
+    verifiedExitIp: state.verifiedExitIp ?? account?.lastVerifiedExitIp,
+    verifiedCountry: state.verifiedCountry ?? account?.lastVerifiedCountry,
+    latencyMs: state.latencyMs ?? account?.lastLatencyMs
+  }
+}
+
 export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   readonly kind = 'electron-isolated' as const
 
@@ -209,6 +247,9 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   private readonly views = new Map<string, ManagedAccountView>()
   private readonly states = new Map<string, AccountRuntimeState>()
   private readonly preparing = new Map<string, Promise<AccountRuntimeSnapshot>>()
+  private readonly recoveryRetries = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly recoveryAttempts = new Map<string, number>()
+  private readonly refreshInFlight = new Map<string, Promise<NetworkAuditSnapshot>>()
 
   private splitLayout: SplitViewLayout = {
     enabled: false,
@@ -217,6 +258,8 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   }
   private currentBounds: { primary?: ViewBounds; secondary?: ViewBounds } = {}
   private attachedViews = new Set<string>()
+  /** True while the renderer wants all native views hidden (non-Muse route or overlay open). */
+  private viewsHidden = false
   private lastDirectExitIp?: string
 
   constructor(options: ElectronIsolatedRuntimeOptions) {
@@ -254,6 +297,9 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       throw new Error(`Account not found: ${accountId}`)
     }
 
+    // Renderer is actively showing the Muse workspace again (route switched back / modal closed).
+    this.viewsHidden = false
+
     if (slot === 'secondary') {
       this.splitLayout = {
         enabled: true,
@@ -287,7 +333,14 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     this.applyCurrentBounds()
   }
 
+  /**
+   * Renderer requested hiding all native views (switched to another route, or an overlay/modal is
+   * open). Keep them detached until the renderer explicitly activates a view again — background
+   * work such as auto-recovery retries, reloads or egress probes must never re-attach a native
+   * WebContentsView on top of the current page.
+   */
   async hideAll(): Promise<void> {
+    this.viewsHidden = true
     this.detachAllFromWindow()
     this.emitRuntimeUpdated()
   }
@@ -328,31 +381,194 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     const account = this.store.getAccount(accountId)
     if (!account) throw new Error(`Account not found: ${accountId}`)
 
+    this.cancelRecoveryTimer(accountId)
+
+    const state = this.getOrCreateState(accountId, account)
     const managed = this.views.get(accountId)
-    if (
+
+    const isQuarantined = account.health === 'quarantined' || account.health === 'banned'
+    const needsReprepare =
+      isQuarantined ||
       !managed ||
       managed.view.webContents.isDestroyed() ||
       !managed.proxyReady ||
-      account.health === 'quarantined' ||
-      account.health === 'banned'
-    ) {
-      await this.prepareAccountView(account, true)
+      state.proxyStatus === 'blocked_fail_closed' ||
+      state.proxyStatus === 'error' ||
+      state.liveState === 'blocked'
+
+    if (needsReprepare) {
+      // Re-run the full Fail-Closed preparation (proxy probe + loopback bridge + session proxy)
+      // and force a fresh navigation even if the entry URL had been requested before.
+      await this.prepareAccountView(account, true, { forceReload: true, skipFastPath: true })
       this.syncAttachedViews()
       this.emitRuntimeUpdated()
       return
     }
 
-    const currentUrl = managed.view.webContents.getURL()
-    if (!currentUrl || currentUrl === 'about:blank') {
-      managed.loadedEntryUrl = false
-      await this.prepareAccountView(account, true)
-      this.syncAttachedViews()
-      this.emitRuntimeUpdated()
-      return
-    }
+    // Healthy warm view: explicitly navigate instead of relying on webContents.reload(),
+    // which is silently dropped on Chromium error pages or when the site's beforeunload
+    // handler vetoes the reload.
+    state.liveState = 'connecting'
+    state.lastError = undefined
+    this.emitRuntimeUpdated()
 
     managed.lastActiveAt = Date.now()
-    managed.view.webContents.reload()
+    const targetUrl = this.resolveReloadUrl(state.url, managed)
+    try {
+      await managed.view.webContents.loadURL(targetUrl)
+      if (!managed.view.webContents.isDestroyed()) {
+        state.url = managed.view.webContents.getURL() || targetUrl
+      }
+      this.markAccountLoadSucceeded(accountId)
+    } catch (err) {
+      const errCode = (err as { errno?: number } | null)?.errno
+      const errMessage = err instanceof Error ? err.message : String(err)
+      if (errCode !== -3 && !errMessage.includes('ERR_ABORTED')) {
+        state.lastError = errMessage
+        state.liveState = 'error'
+        managed.loadedEntryUrl = false
+        this.scheduleRecoveryRetry(accountId)
+      }
+    }
+    this.emitRuntimeUpdated()
+
+    // Also refresh exit IP / latency / proxy health in the background so status badges are live.
+    // (Do NOT let that probe re-trigger reloadAccount, otherwise failures would ping-pong forever.)
+    void this.refreshAccountStatus(accountId, { reloadIfBroken: false }).catch(() => undefined)
+  }
+
+  /**
+   * Live proxy health refresh ("防泄漏体检" / "刷新状态"):
+   * Probes exit IP + latency through the account's assigned proxy (and relay), persists fresh
+   * values onto the account + proxy slot, clears stale error/blocked state when recovered,
+   * or marks `proxyStatus: 'error'` with the real failure reason when the egress is down.
+   */
+  async refreshAccountStatus(
+    accountId: string,
+    opts?: { reloadIfBroken?: boolean }
+  ): Promise<NetworkAuditSnapshot> {
+    const account = this.store.getAccount(accountId)
+    if (!account) throw new Error(`Account not found: ${accountId}`)
+    const inflight = this.refreshInFlight.get(accountId)
+    if (inflight) return await inflight
+    const run = this.doRefreshAccountStatus(account, opts).finally(() => {
+      this.refreshInFlight.delete(accountId)
+    })
+    this.refreshInFlight.set(accountId, run)
+    return await run
+  }
+
+  private async doRefreshAccountStatus(
+    account: MuseAccount,
+    opts?: { reloadIfBroken?: boolean }
+  ): Promise<NetworkAuditSnapshot> {
+    const state = this.getOrCreateState(account.id, account)
+    if (account.health === 'quarantined' || account.health === 'banned') {
+      return this.getNetworkAudit(account.id)
+    }
+
+    const settings = this.store.getSettings()
+    let proxyUrl: string | undefined
+    let relayProxyUrl: string | undefined
+    try {
+      proxyUrl = await this.resolveAccountProxyUrl(account)
+      if (account.strictProxyOnly && !proxyUrl) {
+        throw new Error(
+          'Strict proxy mode enabled: assign a healthy proxy slot before loading muse.ai'
+        )
+      }
+      if (proxyUrl) relayProxyUrl = resolveConfiguredRelayProxy(settings.isolation)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      state.lastError = message
+      state.proxyStatus = 'error'
+      state.checkedAt = Date.now()
+      if (state.liveState !== 'blocked') state.liveState = 'error'
+      this.emitRuntimeUpdated()
+      return this.getNetworkAudit(account.id)
+    }
+
+    const verification = await this.verifyEgressFn({
+      account,
+      proxyUrl,
+      relayProxyUrl,
+      otherAccounts: this.store.listAccounts(),
+      enforceExitIpCheck: settings.isolation.enforceExitIpCheck,
+      maxAccountsPerProxy: settings.isolation.maxAccountsPerProxy
+    })
+    if (verification.directExitIp) {
+      this.lastDirectExitIp = verification.directExitIp
+    }
+
+    if (verification.ok && verification.probe) {
+      const probe = verification.probe
+      state.verifiedExitIp = probe.exitIp
+      state.verifiedCountry = probe.country
+      state.latencyMs = probe.latencyMs
+      state.checkedAt = probe.checkedAt
+      state.lastError = undefined
+      state.proxyStatus = proxyUrl ? 'connected' : 'direct'
+      if (state.liveState === 'blocked') state.liveState = 'offline'
+
+      const prevFp = account.fingerprint
+      const updatedAccount = await this.store
+        .updateAccount(account.id, {
+          lastVerifiedExitIp: probe.exitIp,
+          lastVerifiedCountry: probe.country,
+          lastLatencyMs: probe.latencyMs,
+          lastVerifiedAt: probe.checkedAt
+        })
+        .catch(() => undefined)
+      if (account.proxySlotId) {
+        await this.store
+          .updateProxySlot(account.proxySlotId, {
+            lastExitIp: probe.exitIp,
+            lastCountry: probe.country,
+            lastLatencyMs: probe.latencyMs,
+            lastCheckedAt: probe.checkedAt,
+            lastError: undefined
+          })
+          .catch(() => undefined)
+      }
+      if (updatedAccount) {
+        const geoChanged =
+          prevFp.timezone !== updatedAccount.fingerprint.timezone ||
+          prevFp.locale !== updatedAccount.fingerprint.locale ||
+          prevFp.acceptLanguage !== updatedAccount.fingerprint.acceptLanguage
+        if (geoChanged) {
+          installSessionHeaderGuard(this.deps.fromPartition(getAccountPartition(account.id)), updatedAccount.fingerprint)
+          await this.destroyAccountView(account.id).catch(() => undefined)
+        }
+        this.onAccountUpdated?.(updatedAccount)
+      }
+      this.emitRuntimeUpdated()
+
+      const managed = this.views.get(account.id)
+      if (
+        opts?.reloadIfBroken !== false &&
+        managed &&
+        !managed.view.webContents.isDestroyed() &&
+        managed.proxyReady &&
+        (!managed.loadedEntryUrl || state.liveState === 'error')
+      ) {
+        void this.reloadAccount(account.id).catch(() => undefined)
+      }
+    } else {
+      const message =
+        verification.error ||
+        verification.collision?.message ||
+        'Proxy egress probe failed'
+      state.lastError = message
+      state.checkedAt = Date.now()
+      state.proxyStatus = 'error'
+      if (state.liveState !== 'blocked') state.liveState = 'error'
+      this.emitRuntimeUpdated()
+      if (verification.collision?.reason === 'probe_failed' || !verification.collision?.reason) {
+        this.scheduleRecoveryRetry(account.id)
+      }
+    }
+
+    return this.getNetworkAudit(account.id)
   }
 
   async navigateAccount(accountId: string, url: string): Promise<void> {
@@ -391,6 +607,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   }
 
   async destroyAccountView(accountId: string): Promise<void> {
+    this.resetRecoveryState(accountId)
     const managed = this.views.get(accountId)
     this.views.delete(accountId)
 
@@ -495,6 +712,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   ): Promise<{ account: MuseAccount; proxySlot?: ProxySlot; affectedAccountIds: string[] }> {
     const partition = getAccountPartition(accountId)
     const ses = this.views.get(accountId)?.session ?? this.deps.fromPartition(partition)
+    this.resetRecoveryState(accountId)
 
     // 1. Immediately Fail-Closed the session and kill active connections + loopback bridge.
     await this.applyFailClosedProxy(ses, accountId, reason)
@@ -513,6 +731,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     for (const peerId of result.affectedAccountIds) {
       const peerPartition = getAccountPartition(peerId)
       const peerSes = this.views.get(peerId)?.session ?? this.deps.fromPartition(peerPartition)
+      this.resetRecoveryState(peerId)
       await this.applyFailClosedProxy(peerSes, peerId, peerReason)
       await this.bridgeManager.stop(peerId).catch(() => undefined)
       const peerManaged = this.views.get(peerId)
@@ -589,6 +808,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     const account = this.store.getAccount(accountId)
     if (!account) throw new Error(`Account not found: ${accountId}`)
     const state = this.getOrCreateState(accountId, account)
+    const picked = pickFreshEgress(account, state)
     return {
       accountId,
       partition: getAccountPartition(accountId),
@@ -597,9 +817,9 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       localBridgeUrl: state.localBridgeUrl,
       relayActive: state.relayActive,
       relayEndpoint: state.relayEndpoint,
-      verifiedExitIp: state.verifiedExitIp ?? account.lastVerifiedExitIp,
-      verifiedCountry: state.verifiedCountry ?? account.lastVerifiedCountry,
-      latencyMs: state.latencyMs ?? account.lastLatencyMs,
+      verifiedExitIp: picked.verifiedExitIp,
+      verifiedCountry: picked.verifiedCountry,
+      latencyMs: picked.latencyMs,
       webrtcPolicy: 'disable_non_proxied_udp',
       quicDisabled: true,
       remoteDnsEnforced: true,
@@ -623,6 +843,10 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       state.liveState = 'offline'
       state.proxyStatus = account.strictProxyOnly === false ? 'direct' : 'standby'
       state.lastError = undefined
+      this.resetRecoveryState(accountId)
+      // The previous page may be a Fail-Closed error page; force a fresh navigation on next activation.
+      const managed = this.views.get(accountId)
+      if (managed) managed.loadedEntryUrl = false
       this.emitRuntimeUpdated()
     }
   }
@@ -693,6 +917,10 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
         state.liveState = 'offline'
         state.proxyStatus = account.strictProxyOnly === false ? 'direct' : 'standby'
         state.lastError = undefined
+        this.resetRecoveryState(accountId)
+        // Previous page failed while blocked/fail-closed: make the next activation navigate fresh.
+        const managed = this.views.get(accountId)
+        if (managed) managed.loadedEntryUrl = false
       }
       this.emitRuntimeUpdated()
     }
@@ -703,6 +931,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     const account = this.store.getAccount(accountId)
     const state = this.getOrCreateState(accountId, account)
     const managed = this.views.get(accountId)
+    const picked = pickFreshEgress(account, state)
     return {
       accountId,
       liveState: state.liveState,
@@ -722,9 +951,9 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
         localBridgeUrl: state.localBridgeUrl,
         relayActive: state.relayActive,
         relayEndpoint: state.relayEndpoint,
-        verifiedExitIp: state.verifiedExitIp ?? account?.lastVerifiedExitIp,
-        verifiedCountry: state.verifiedCountry ?? account?.lastVerifiedCountry,
-        latencyMs: state.latencyMs ?? account?.lastLatencyMs,
+        verifiedExitIp: picked.verifiedExitIp,
+        verifiedCountry: picked.verifiedCountry,
+        latencyMs: picked.latencyMs,
         webrtcPolicy: 'disable_non_proxied_udp',
         quicDisabled: true,
         remoteDnsEnforced: true,
@@ -808,6 +1037,11 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
 
   async dispose(): Promise<void> {
     this.detachAllFromWindow()
+    for (const timer of this.recoveryRetries.values()) {
+      clearTimeout(timer)
+    }
+    this.recoveryRetries.clear()
+    this.recoveryAttempts.clear()
     const ids = Array.from(this.views.keys())
     for (const id of ids) {
       await this.destroyAccountView(id)
@@ -821,12 +1055,13 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
 
   private async prepareAccountView(
     account: MuseAccount,
-    loadMuse: boolean
+    loadMuse: boolean,
+    opts?: PrepareAccountOptions
   ): Promise<AccountRuntimeSnapshot> {
     const inflight = this.preparing.get(account.id)
     if (inflight) return inflight
 
-    const run = this.doPrepareAccountView(account, loadMuse).finally(() => {
+    const run = this.doPrepareAccountView(account, loadMuse, opts).finally(() => {
       this.preparing.delete(account.id)
     })
     this.preparing.set(account.id, run)
@@ -835,7 +1070,8 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
 
   private async doPrepareAccountView(
     account: MuseAccount,
-    loadMuse: boolean
+    loadMuse: boolean,
+    opts?: PrepareAccountOptions
   ): Promise<AccountRuntimeSnapshot> {
     const partition = getAccountPartition(account.id)
     const ses = this.deps.fromPartition(partition)
@@ -880,6 +1116,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     // Fast-path: reuse already-verified warm view without resetting proxy,
     // dropping active connections, or re-probing egress on every UI re-activation.
     if (
+      !opts?.skipFastPath &&
       managed &&
       !managed.view.webContents.isDestroyed() &&
       managed.bridgeInjected === wantBridge &&
@@ -892,22 +1129,24 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     ) {
       managed.lastActiveAt = Date.now()
       this.syncAttachedViews()
-      if (loadMuse && !managed.loadedEntryUrl && !managed.view.webContents.isDestroyed()) {
+      const shouldNavigate = loadMuse && (opts?.forceReload || !managed.loadedEntryUrl)
+      if (shouldNavigate && !managed.view.webContents.isDestroyed()) {
         managed.loadedEntryUrl = true
+        const targetUrl = opts?.forceReload ? this.resolveReloadUrl(state.url, managed) : MUSE_ENTRY_URL
         try {
-          await managed.view.webContents.loadURL(MUSE_ENTRY_URL)
+          await managed.view.webContents.loadURL(targetUrl)
           if (!managed.view.webContents.isDestroyed()) {
-            state.url = managed.view.webContents.getURL() || MUSE_ENTRY_URL
+            state.url = managed.view.webContents.getURL() || targetUrl
           }
-          if (state.liveState === 'connecting') {
-            state.liveState = 'idle'
-          }
+          this.markAccountLoadSucceeded(account.id)
         } catch (err) {
           const errCode = (err as { errno?: number } | null)?.errno
           const errMessage = err instanceof Error ? err.message : String(err)
           if (errCode !== -3 && !errMessage.includes('ERR_ABORTED')) {
             state.lastError = errMessage
             state.liveState = 'error'
+            managed.loadedEntryUrl = false
+            this.scheduleRecoveryRetry(account.id)
           }
         }
       } else if (state.liveState === 'connecting') {
@@ -1011,6 +1250,11 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
           },
           timestamp: Date.now()
         })
+        // Transient egress/probe failures (network down, proxy port closed, timeout) recover
+        // automatically with exponential backoff; IP collisions/leaks need user action.
+        if (verification.collision.reason === 'probe_failed') {
+          this.scheduleRecoveryRetry(account.id)
+        }
         return this.getAccountRuntimeSnapshot(account.id)
       }
 
@@ -1087,6 +1331,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
           message,
           timestamp: Date.now()
         })
+        this.scheduleRecoveryRetry(account.id)
         return this.getAccountRuntimeSnapshot(account.id)
       }
     } else {
@@ -1158,16 +1403,16 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     this.emitRuntimeUpdated()
 
     // Step 6: Load https://muse.ai ONLY after proxyReady + verification pass.
-    if (loadMuse && !managed.loadedEntryUrl && !managed.view.webContents.isDestroyed()) {
+    const shouldLoad = loadMuse && (opts?.forceReload || !managed.loadedEntryUrl)
+    if (shouldLoad && !managed.view.webContents.isDestroyed()) {
       managed.loadedEntryUrl = true
+      const targetUrl = opts?.forceReload ? this.resolveReloadUrl(state.url, managed) : MUSE_ENTRY_URL
       try {
-        await managed.view.webContents.loadURL(MUSE_ENTRY_URL)
+        await managed.view.webContents.loadURL(targetUrl)
         if (!managed.view.webContents.isDestroyed()) {
-          state.url = managed.view.webContents.getURL() || MUSE_ENTRY_URL
+          state.url = managed.view.webContents.getURL() || targetUrl
         }
-        if (state.liveState === 'connecting') {
-          state.liveState = 'idle'
-        }
+        this.markAccountLoadSucceeded(account.id)
       } catch (err) {
         // Ignore benign ERR_ABORTED (-3) caused by normal site redirects (e.g. muse.ai -> auth.muse.ai).
         const errCode = (err as { errno?: number } | null)?.errno
@@ -1175,9 +1420,11 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
         if (errCode !== -3 && !errMessage.includes('ERR_ABORTED')) {
           state.lastError = errMessage
           state.liveState = 'error'
+          managed.loadedEntryUrl = false
+          this.scheduleRecoveryRetry(account.id)
         }
       }
-    } else if (state.liveState === 'connecting') {
+    } else if (!opts?.forceReload && state.liveState === 'connecting') {
       state.liveState = 'idle'
     }
 
@@ -1189,15 +1436,23 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     webContents: WebContentsLike,
     isTeam: boolean
   ): void {
+    // A site `beforeunload` handler must never silently veto user-triggered reloads/navigation
+    // (otherwise the refresh button appears to do nothing forever).
+    webContents.on('will-prevent-unload', (event: unknown) => {
+      const evt = event as { preventDefault?: () => void } | null | undefined
+      evt?.preventDefault?.()
+    })
+
+    // `did-finish-load` also fires after a failed main-frame navigation (Chromium error page),
+    // so success state is only finalized by `did-navigate` (which never fires for error pages).
     webContents.on('did-finish-load', () => {
       if (webContents.isDestroyed()) return
       const state = this.getOrCreateState(accountId)
-      state.url = webContents.getURL() || state.url
+      if (isWebUrl(webContents.getURL())) {
+        state.url = webContents.getURL()
+      }
       const title = webContents.getTitle()
       if (title) state.sessionTitle = title
-      if (state.liveState === 'connecting') {
-        state.liveState = 'idle'
-      }
       if (isTeam) {
         this.onTeamViewLoaded?.(accountId, webContents)
       }
@@ -1211,7 +1466,16 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
         typeof nextUrl === 'string' && nextUrl ? nextUrl : webContents.getURL() || ''
       if (!resolvedUrl) return
       const state = this.getOrCreateState(accountId)
-      state.url = resolvedUrl
+      if (isWebUrl(resolvedUrl)) {
+        // A real page committed: clear previous load errors and recover to `idle`.
+        state.url = resolvedUrl
+        state.lastError = undefined
+        if (state.liveState === 'connecting' || state.liveState === 'error') {
+          state.liveState = 'idle'
+        }
+        this.markAccountLoadSucceeded(accountId)
+        this.emitRuntimeUpdated()
+      }
       this.onViewNavigated?.(accountId, webContents, resolvedUrl)
     }
 
@@ -1245,9 +1509,104 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
         if (state.liveState !== 'blocked') {
           state.liveState = 'error'
         }
+        const managed = this.views.get(accountId)
+        if (managed) {
+          managed.loadedEntryUrl = false
+        }
+        this.scheduleRecoveryRetry(accountId)
         this.emitRuntimeUpdated()
       }
     )
+  }
+
+  // ---------------------------------------------------------------------------
+  // Reload targeting, load-success reconciliation, and automatic recovery retries
+  // ---------------------------------------------------------------------------
+
+  /** Pick the URL to re-open on reload: current page, last known web URL, or the Muse entry URL. */
+  private resolveReloadUrl(lastKnownUrl: string | undefined, managed: ManagedAccountView): string {
+    const current = managed.view.webContents.getURL()
+    if (isWebUrl(current) && !current.startsWith('chrome-error')) return current
+    if (isWebUrl(lastKnownUrl) && !lastKnownUrl.startsWith('chrome-error')) return lastKnownUrl
+    return MUSE_ENTRY_URL
+  }
+
+  private markAccountLoadSucceeded(accountId: string): void {
+    const managed = this.views.get(accountId)
+    if (managed) managed.loadedEntryUrl = true
+    const state = this.states.get(accountId)
+    if (state) {
+      state.lastError = undefined
+      if (
+        state.liveState === 'connecting' ||
+        state.liveState === 'error' ||
+        state.liveState === 'offline'
+      ) {
+        state.liveState = 'idle'
+      }
+    }
+    this.resetRecoveryState(accountId)
+  }
+
+  private cancelRecoveryTimer(accountId: string): void {
+    const timer = this.recoveryRetries.get(accountId)
+    if (timer) {
+      clearTimeout(timer)
+      this.recoveryRetries.delete(accountId)
+    }
+  }
+
+  private resetRecoveryState(accountId: string): void {
+    this.cancelRecoveryTimer(accountId)
+    this.recoveryAttempts.delete(accountId)
+  }
+
+  /**
+   * Schedule an automatic reload/verification retry with exponential backoff (3s → 30s, +jitter).
+   * The retry stops as soon as a page load succeeds, the view is destroyed, or the account is quarantined.
+   */
+  private scheduleRecoveryRetry(accountId: string): void {
+    const account = this.store.getAccount(accountId)
+    if (!account || account.health === 'quarantined' || account.health === 'banned') return
+    if (this.recoveryRetries.has(accountId)) return
+
+    const attempt = (this.recoveryAttempts.get(accountId) ?? 0) + 1
+    this.recoveryAttempts.set(accountId, attempt)
+    const backoff = Math.min(
+      RECOVERY_RETRY_MAX_MS,
+      RECOVERY_RETRY_BASE_MS * 2 ** Math.min(attempt - 1, 4)
+    )
+    const delay = backoff + Math.floor(Math.random() * Math.min(600, backoff))
+    const timer = setTimeout(() => {
+      if (this.recoveryRetries.get(accountId) !== timer) return
+      this.recoveryRetries.delete(accountId)
+      void this.runRecoveryAttempt(accountId)
+    }, delay)
+    timer.unref?.()
+    this.recoveryRetries.set(accountId, timer)
+  }
+
+  private async runRecoveryAttempt(accountId: string): Promise<void> {
+    const account = this.store.getAccount(accountId)
+    if (!account || account.health === 'quarantined' || account.health === 'banned') {
+      this.resetRecoveryState(accountId)
+      return
+    }
+    try {
+      await this.reloadAccount(accountId)
+    } catch {
+      // Unexpected error: keep backing off instead of giving up silently.
+    }
+    const state = this.states.get(accountId)
+    const busyStates: AccountLiveState[] = ['idle', 'streaming', 'waiting_approval', 'connecting']
+    if (
+      state &&
+      !busyStates.includes(state.liveState) &&
+      !this.recoveryRetries.has(accountId) &&
+      !this.preparing.has(accountId)
+    ) {
+      this.scheduleRecoveryRetry(accountId)
+    }
   }
 
   private async handleBridgeCrash(accountId: string, err: Error): Promise<void> {
@@ -1266,6 +1625,8 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       message: reason,
       timestamp: Date.now()
     })
+    // Auto-rebuild the bridge + session proxy in the background (bounded backoff).
+    this.scheduleRecoveryRetry(accountId)
     this.emitRuntimeUpdated()
   }
 
@@ -1297,6 +1658,12 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     state.liveState = 'blocked'
     state.lastError = reason
     state.checkedAt = Date.now()
+    // A blocked session points at the blackhole proxy; force the next activation/recovery
+    // through the full prepare path so the session proxy is rebuilt before any navigation.
+    const managed = this.views.get(accountId)
+    if (managed) {
+      managed.proxyReady = false
+    }
   }
 
   private async resolveAccountProxyUrl(account: MuseAccount): Promise<string | undefined> {
@@ -1387,6 +1754,12 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   private syncAttachedViews(): void {
     const win = this.hostWindow
     if (!win || win.isDestroyed()) return
+
+    // Renderer hid all native views (other route / modal open): never re-attach in the background.
+    if (this.viewsHidden) {
+      this.detachAllFromWindow()
+      return
+    }
 
     const desired = new Set<string>()
     if (this.splitLayout.primaryAccountId && this.views.has(this.splitLayout.primaryAccountId)) {

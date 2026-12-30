@@ -336,6 +336,57 @@ export function computeSplitBounds(
   }
 }
 
+export interface MenuAnchorRect {
+  left: number
+  top: number
+  right: number
+  bottom: number
+}
+
+export interface MenuPositionOptions {
+  align?: 'left' | 'right'
+  gap?: number
+  margin?: number
+}
+
+export interface MenuPosition {
+  left: number
+  top: number
+  maxHeight: number
+}
+
+/**
+ * Compute a viewport-safe fixed position for floating menus (context menus / popovers)
+ * so they are never clipped by scroll containers or the window edge: aligns to the anchor,
+ * flips above the anchor when there is no room below, and caps `maxHeight` for internal scroll.
+ */
+export function computeMenuPosition(
+  anchor: MenuAnchorRect,
+  menu: { width: number; height: number },
+  viewport: { width: number; height: number },
+  opts?: MenuPositionOptions
+): MenuPosition {
+  const align = opts?.align ?? 'left'
+  const gap = Math.max(0, opts?.gap ?? 6)
+  const margin = Math.max(0, opts?.margin ?? 8)
+  const width = Math.max(0, menu.width)
+  const height = Math.max(0, menu.height)
+
+  const rawLeft = align === 'right' ? anchor.right - width : anchor.left
+  const maxLeft = Math.max(margin, viewport.width - width - margin)
+  const left = Math.min(Math.max(margin, rawLeft), maxLeft)
+
+  let top = anchor.bottom + gap
+  if (top + height > viewport.height - margin) {
+    const above = anchor.top - gap - height
+    top = above >= margin ? above : margin
+  }
+  top = Math.min(Math.max(margin, top), Math.max(margin, viewport.height - margin))
+  const maxHeight = Math.max(80, Math.floor(viewport.height - top - margin))
+
+  return { left: Math.round(left), top: Math.round(top), maxHeight }
+}
+
 export interface NativeViewHideState {
   activeRoute: WorkspaceRoute
   overlayLockCount: number

@@ -4,7 +4,8 @@ import {
   type IsolationAlertEvent,
   type McpServerStatus,
   type MuseIsleApi,
-  type OrchestratorStreamEvent
+  type OrchestratorStreamEvent,
+  type UpdateDownloadProgress
 } from '@shared/ipc'
 import type {
   McpApprovalRequest,
@@ -28,6 +29,20 @@ const api: MuseIsleApi = {
     electron: process.versions.electron ?? '',
     chrome: process.versions.chrome ?? '',
     node: process.versions.node ?? ''
+  },
+  app: {
+    openExternal: (url) => ipcRenderer.invoke(IPC_CHANNELS.app.openExternal, url),
+    updateCheck: () => ipcRenderer.invoke(IPC_CHANNELS.app.updateCheck),
+    updateDownload: (downloadUrl, assetName, expectedSize, preferredLineId) =>
+      ipcRenderer.invoke(
+        IPC_CHANNELS.app.updateDownload,
+        downloadUrl,
+        assetName,
+        expectedSize,
+        preferredLineId
+      ),
+    updateInstall: (filePath) => ipcRenderer.invoke(IPC_CHANNELS.app.updateInstall, filePath),
+    updateCancel: () => ipcRenderer.invoke(IPC_CHANNELS.app.updateCancel)
   },
   accounts: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.accounts.list),
@@ -139,7 +154,9 @@ const api: MuseIsleApi = {
     onMcpStatusChanged: (listener) =>
       subscribe<McpServerStatus>(IPC_CHANNELS.events.mcpStatusChanged, listener),
     onIsolationAlert: (listener) =>
-      subscribe<IsolationAlertEvent>(IPC_CHANNELS.events.isolationAlert, listener)
+      subscribe<IsolationAlertEvent>(IPC_CHANNELS.events.isolationAlert, listener),
+    onUpdateProgress: (listener) =>
+      subscribe<UpdateDownloadProgress>(IPC_CHANNELS.events.updateProgress, listener)
   }
 }
 

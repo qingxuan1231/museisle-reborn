@@ -4,7 +4,11 @@ import {
   Check,
   Compass,
   Copy,
+  Download,
+  ExternalLink,
+  Info,
   KeyRound,
+  Loader2,
   Moon,
   Network,
   Palette,
@@ -19,7 +23,20 @@ import {
   Trash2,
   Zap
 } from 'lucide-react'
-import type { McpClientSnippets } from '@shared/ipc'
+import {
+  APP_ABOUT_DESCRIPTION,
+  APP_BUILD_VERSION,
+  APP_LICENSE_NOTE,
+  APP_RELEASES_URL,
+  APP_RELEASE_HIGHLIGHTS,
+  APP_REPO_LABEL,
+  APP_REPO_URL,
+  APP_UPSTREAM_LABEL,
+  APP_UPSTREAM_URL,
+  APP_VERSION_LABEL,
+  getMirrorDownloadLinks
+} from '@shared/appMeta'
+import type { McpClientSnippets, UpdateCheckResult } from '@shared/ipc'
 import { clampMaxAccountsPerProxy, getSlotAssignedAccountIds } from '@shared/proxyPool'
 import type {
   ManualObserverMode,
@@ -34,6 +51,7 @@ import type {
 import { cn } from '@/lib/cn'
 import { getMuseIsleApi } from '@/lib/ipcClient'
 import { type SettingsTab, useAppStore } from '@/store/useAppStore'
+import { UpdateModal } from './UpdateModal'
 
 interface HeaderPair {
   key: string
@@ -135,6 +153,9 @@ export function SettingsView() {
   const [snippets, setSnippets] = useState<McpClientSnippets | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [mcpBusy, setMcpBusy] = useState(false)
+  const [updateModalOpen, setUpdateModalOpen] = useState(false)
+  const [aboutCheck, setAboutCheck] = useState<UpdateCheckResult | null>(null)
+  const [aboutChecking, setAboutChecking] = useState(false)
 
   // --- Tab 4: Memory & Appearance ---
   const [manualObserverMode, setManualObserverMode] = useState<ManualObserverMode>(
@@ -442,8 +463,63 @@ export function SettingsView() {
     { id: 'orchestrator', label: '协调者模型', icon: Compass },
     { id: 'proxies', label: '代理池与防连坐', icon: Network },
     { id: 'mcp', label: '本地 MCP 服务', icon: Server },
-    { id: 'memory', label: '记忆与外观', icon: Palette }
+    { id: 'memory', label: '记忆与外观', icon: Palette },
+    { id: 'about', label: '关于', icon: Info }
   ]
+
+  const aboutEnvironment = getMuseIsleApi()?.versions
+
+  const openAboutLink = async (url: string, title: string) => {
+    const api = getMuseIsleApi()
+    if (!api) return
+    try {
+      const opened = await api.app.openExternal(url)
+      if (!opened) {
+        pushToast({ tone: 'error', title, detail: `无法打开链接，请手动复制：${url}` })
+      }
+    } catch {
+      pushToast({ tone: 'error', title, detail: `无法打开链接，请手动复制：${url}` })
+    }
+  }
+
+  // 关于页：进入时自动检查最新 Release，直链与国内镜像链接都来自这次检查结果（动态获取，不写死）。
+  const runAboutCheck = async () => {
+    const api = getMuseIsleApi()
+    if (!api) return
+    setAboutChecking(true)
+    try {
+      const result = await api.app.updateCheck()
+      setAboutCheck(result)
+    } catch (err) {
+      setAboutCheck({
+        status: 'error',
+        currentVersion: APP_BUILD_VERSION,
+        message: err instanceof Error ? err.message : String(err)
+      })
+    } finally {
+      setAboutChecking(false)
+    }
+  }
+
+  useEffect(() => {
+    if (settingsTab === 'about') {
+      void runAboutCheck()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsTab])
+
+  const aboutDownloadUrl =
+    aboutCheck &&
+    (aboutCheck.status === 'update_available' || aboutCheck.status === 'up_to_date') &&
+    aboutCheck.downloadUrl
+      ? aboutCheck.downloadUrl
+      : null
+  const aboutMirrorLinks = aboutDownloadUrl ? getMirrorDownloadLinks(aboutDownloadUrl) : []
+  const formatAboutSize = (bytes?: number) => {
+    if (!bytes || bytes <= 0) return '大小未知'
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+    return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  }
 
   return (
     <div className="flex h-full min-w-0 flex-1 bg-main">
@@ -1593,8 +1669,193 @@ export function SettingsView() {
               </div>
             </>
           )}
+
+          {/* TAB 5: ABOUT */}
+          {settingsTab === 'about' && (
+            <>
+              <div>
+                <h2 className="text-[16px] font-semibold text-ink">关于 MuseIsle</h2>
+                <p className="mt-1 text-[12.5px] text-ink-muted">版本信息、本版修复说明与获取更新。</p>
+              </div>
+
+              <div className="space-y-3 rounded-2xl border border-line bg-surface p-5 shadow-card">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <Info className="size-5 text-accent-500" />
+                  <span className="text-[15px] font-semibold text-ink">MuseIsle</span>
+                  <span className="rounded-full border border-accent-500/30 bg-accent-50 px-2.5 py-0.5 text-[11.5px] font-semibold text-accent-700">
+                    {APP_VERSION_LABEL}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void copyText('about-version', APP_VERSION_LABEL)}
+                    className="press inline-flex items-center gap-1 rounded-lg border border-line px-2 py-1 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink"
+                  >
+                    {copiedKey === 'about-version' ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                    {copiedKey === 'about-version' ? '已复制' : '复制版本号'}
+                  </button>
+                </div>
+                <p className="text-[12.5px] leading-relaxed text-ink-secondary">{APP_ABOUT_DESCRIPTION}</p>
+                <p className="text-[11.5px] text-ink-muted">
+                  构建标识 {APP_BUILD_VERSION}
+                  {aboutEnvironment
+                    ? ` · Electron ${aboutEnvironment.electron} · Chrome ${aboutEnvironment.chrome} · Node ${aboutEnvironment.node}`
+                    : ''}
+                </p>
+              </div>
+
+              <div className="space-y-3 rounded-2xl border border-line bg-surface p-5 shadow-card">
+                <h3 className="text-[13.5px] font-semibold text-ink">{APP_VERSION_LABEL} · 更新说明</h3>
+                <ul className="space-y-2.5">
+                  {APP_RELEASE_HIGHLIGHTS.map((item, index) => (
+                    <li key={item.title} className="flex gap-2.5 text-[12.5px] leading-relaxed">
+                      <span className="mt-[2px] grid size-[18px] shrink-0 place-items-center rounded-full bg-accent-50 text-[10.5px] font-semibold text-accent-700 tabular-nums">
+                        {index + 1}
+                      </span>
+                      <div>
+                        <span className="font-medium text-ink">{item.title}：</span>
+                        <span className="text-ink-secondary">{item.detail}</span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="space-y-3 rounded-2xl border border-line bg-surface p-5 shadow-card">
+                <h3 className="text-[13.5px] font-semibold text-ink">获取更新</h3>
+                <p className="text-[12.5px] leading-relaxed text-ink-secondary">
+                  本项目仓库为 <span className="font-medium text-ink">{APP_REPO_LABEL}</span>。进入本页会自动检查项目仓库的最新 Release 并获取安装包下载地址，下方直链与国内镜像链接均由检查结果动态生成。
+                </p>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setUpdateModalOpen(true)}
+                    title="在应用内弹窗检查更新并下载安装最新安装包"
+                    className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-500 px-3.5 py-2 text-[12.5px] font-medium text-white shadow-soft transition-colors hover:bg-accent-600"
+                  >
+                    <Download className="size-4" />
+                    下载最新安装包
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void openAboutLink(APP_REPO_URL, '无法打开项目页')}
+                    className="press inline-flex items-center gap-1.5 rounded-xl border border-line bg-main px-3.5 py-2 text-[12.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink"
+                  >
+                    <ExternalLink className="size-4" />
+                    打开项目页
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void openAboutLink(APP_RELEASES_URL, '无法打开 Releases 页面')}
+                    className="press inline-flex items-center gap-1.5 rounded-xl border border-line bg-main px-3.5 py-2 text-[12.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink"
+                  >
+                    <ExternalLink className="size-4" />
+                    查看 Releases
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runAboutCheck()}
+                    disabled={aboutChecking}
+                    className="press inline-flex items-center gap-1.5 rounded-xl border border-line bg-main px-3.5 py-2 text-[12.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    <RefreshCw className={cn('size-4', aboutChecking && 'animate-spin')} />
+                    {aboutChecking ? '检查中…' : '重新检查'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => aboutDownloadUrl && void copyText('about-download', aboutDownloadUrl)}
+                    disabled={!aboutDownloadUrl}
+                    className="press inline-flex items-center gap-1.5 rounded-xl border border-line bg-main px-3.5 py-2 text-[12.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {copiedKey === 'about-download' ? <Check className="size-4" /> : <Copy className="size-4" />}
+                    {copiedKey === 'about-download' ? '已复制' : '复制下载链接'}
+                  </button>
+                </div>
+                <p className="text-[11.5px] text-ink-muted">
+                  「下载最新安装包」会在应用内弹出下载安装窗口：实时检查最新 Release、获取安装包链接，默认走国内镜像线路（失败自动切换下一条 / GitHub 官方兜底），显示下载进度，下载完成后可直接点「立即安装」启动安装程序。
+                </p>
+                <div className="space-y-1.5 rounded-xl border border-line bg-main px-3.5 py-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[12px] font-medium text-ink">最新版本检查</p>
+                    {aboutCheck?.latestVersion && !aboutChecking ? (
+                      <span className="text-[11px] text-ink-muted">最新版本 {aboutCheck.latestVersion}</span>
+                    ) : null}
+                  </div>
+                  {aboutChecking ? (
+                    <p className="flex items-center gap-1.5 text-[11.5px] text-ink-muted">
+                      <Loader2 className="size-3.5 animate-spin" />
+                      正在检查项目仓库最新 Release 并获取下载链接…
+                    </p>
+                  ) : aboutCheck?.status === 'update_available' || aboutCheck?.status === 'up_to_date' ? (
+                    <div className="space-y-0.5 text-[11.5px] text-ink-secondary">
+                      <p>
+                        {aboutCheck.status === 'update_available'
+                          ? `发现新版本 ${aboutCheck.latestVersion ?? aboutCheck.tagName ?? ''}`
+                          : `已是最新版本${aboutCheck.latestVersion ? ` ${aboutCheck.latestVersion}` : ''}`}
+                      </p>
+                      <p className="break-all text-ink-muted">
+                        安装包：{aboutCheck.assetName ?? '未知'} · {formatAboutSize(aboutCheck.assetSize)}
+                      </p>
+                      {aboutCheck.message ? <p className="text-ink-muted">{aboutCheck.message}</p> : null}
+                    </div>
+                  ) : aboutCheck?.status === 'no_release' ? (
+                    <p className="text-[11.5px] text-ink-muted">
+                      {aboutCheck.message ?? '项目仓库尚未发布 Release，暂无可用下载链接。'}
+                    </p>
+                  ) : aboutCheck?.status === 'error' ? (
+                    <p className="break-all text-[11.5px] text-red-600">{aboutCheck.message ?? '检查更新失败。'}</p>
+                  ) : (
+                    <p className="text-[11.5px] text-ink-muted">尚未检查。</p>
+                  )}
+                </div>
+                <div className="space-y-1.5 rounded-xl border border-line bg-main px-3.5 py-3">
+                  <p className="text-[12px] font-medium text-ink">国内镜像下载链接</p>
+                  {aboutMirrorLinks.length > 0 ? (
+                    aboutMirrorLinks.map((item) => (
+                      <div key={item.lineId} className="flex items-center justify-between gap-2 text-[11.5px] text-ink-muted">
+                        <span className="shrink-0 font-medium text-ink-secondary">{item.lineLabel}</span>
+                        <span className="min-w-0 flex-1 truncate" title={item.url}>{item.url}</span>
+                        <button
+                          type="button"
+                          onClick={() => void copyText(`mirror-${item.lineId}`, item.url)}
+                          className="press shrink-0 rounded-lg border border-line px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink"
+                        >
+                          {copiedKey === `mirror-${item.lineId}` ? '已复制' : '复制'}
+                        </button>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="text-[11.5px] text-ink-muted">
+                      {aboutChecking
+                        ? '等待检查结果…'
+                        : '检查到可用安装包后，这里会显示由最新下载链接生成的国内镜像链接。'}
+                    </p>
+                  )}
+                </div>
+                <div className="space-y-1 text-[11.5px] text-ink-muted">
+                  <p className="break-all">项目地址：{APP_REPO_URL}</p>
+                  <p className="break-all">
+                    最新安装包直链（GitHub 官方）：
+                    {aboutDownloadUrl ?? (aboutChecking ? '检查中…' : '未获取到（检查失败或尚未发布 Release）')}
+                  </p>
+                  <p className="break-all">更新发布页：{APP_RELEASES_URL}</p>
+                  <p>
+                    上游项目：
+                    <button
+                      type="button"
+                      onClick={() => void openAboutLink(APP_UPSTREAM_URL, '无法打开上游项目页')}
+                      className="underline decoration-dotted underline-offset-2 transition-colors hover:text-ink"
+                    >
+                      {APP_UPSTREAM_LABEL}
+                    </button>
+                  </p>
+                </div>
+                <p className="border-t border-line pt-3 text-[11.5px] text-ink-muted">{APP_LICENSE_NOTE}</p>
+              </div>
+            </>
+          )}
         </div>
       </div>
+      <UpdateModal open={updateModalOpen} onClose={() => setUpdateModalOpen(false)} />
     </div>
   )
 }

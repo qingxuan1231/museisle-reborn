@@ -47,6 +47,7 @@ export function MuseViewportHeader({
   const [editingNote, setEditingNote] = useState(false)
   const [draftNote, setDraftNote] = useState(account.roleNote)
   const [auditing, setAuditing] = useState(false)
+  const [reloading, setReloading] = useState(false)
   const [netPopoverOpen, setNetPopoverOpen] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
   const netPopoverRef = useRef<HTMLDivElement>(null)
@@ -108,8 +109,21 @@ export function MuseViewportHeader({
 
   const handleReload = async () => {
     const api = getMuseIsleApi()
-    if (!api) return
-    await api.views.reload(account.id).catch(() => undefined)
+    if (!api || reloading) return
+    setReloading(true)
+    try {
+      // Reconnects if the proxy/bridge was fail-closed, explicitly re-navigates the page,
+      // and refreshes exit IP / latency in the background.
+      await api.views.reload(account.id)
+    } catch (err) {
+      pushToast({
+        tone: 'error',
+        title: `刷新失败 · ${account.name}`,
+        detail: err instanceof Error ? err.message : String(err)
+      })
+    } finally {
+      setReloading(false)
+    }
   }
 
   const handleAudit = async () => {
@@ -117,15 +131,18 @@ export function MuseViewportHeader({
     if (!api || auditing) return
     setAuditing(true)
     try {
+      // Live probe: re-checks exit IP, country, latency and proxy health, then updates badges.
       const snapshot = await api.accounts.networkAudit(account.id)
+      const ok = snapshot.proxyStatus === 'connected' || snapshot.proxyStatus === 'direct'
       pushToast({
-        tone: snapshot.proxyStatus === 'connected' ? 'success' : 'warning',
-        title: `防泄漏体检 · ${account.name}`,
-        detail: snapshot.verifiedExitIp
-          ? `出口 ${snapshot.verifiedExitIp} (${snapshot.verifiedCountry ?? '--'}) · 延迟 ${snapshot.latencyMs ?? '--'}ms${
-              snapshot.relayActive ? ` · 经中转 ${snapshot.relayEndpoint ?? '已启用'}` : ''
-            } · WebRTC/QUIC/DNS/CDP 正常`
-          : snapshot.lastError || `状态：${snapshot.proxyStatus}`
+        tone: ok ? 'success' : 'warning',
+        title: `${ok ? '防泄漏体检' : '体检异常'} · ${account.name}`,
+        detail:
+          ok && snapshot.verifiedExitIp
+            ? `出口 ${snapshot.verifiedExitIp} (${snapshot.verifiedCountry ?? '--'}) · 延迟 ${snapshot.latencyMs ?? '--'}ms${
+                snapshot.relayActive ? ` · 经中转 ${snapshot.relayEndpoint ?? '已启用'}` : ''
+              } · WebRTC/QUIC/DNS/CDP 正常`
+            : snapshot.lastError || `状态：${snapshot.proxyStatus}`
       })
     } catch (err) {
       pushToast({
@@ -383,7 +400,11 @@ export function MuseViewportHeader({
         {slot === 'primary' ? (
           <button
             type="button"
-            title={splitViewEnabled ? '关闭双屏分栏' : '开启左右双屏分栏'}
+            title={
+              splitViewEnabled
+                ? '关闭双屏分栏'
+                : '开启左右双屏分栏（固定当前页到右侧，左侧可切换其他账号）'
+            }
             onClick={() => void toggleSplitView()}
             className={cn(
               'press-icon grid size-7 place-items-center rounded-[7px] transition-colors',
@@ -408,11 +429,12 @@ export function MuseViewportHeader({
         {/* Reload */}
         <button
           type="button"
-          title="刷新原生 Muse 视图"
+          disabled={reloading}
+          title="重新加载页面并刷新出口状态"
           onClick={() => void handleReload()}
-          className="press-icon grid size-7 place-items-center rounded-[7px] text-ink-muted hover:bg-hover hover:text-ink"
+          className="press-icon grid size-7 place-items-center rounded-[7px] text-ink-muted hover:bg-hover hover:text-ink disabled:opacity-60"
         >
-          <RefreshCw className="size-[14px]" />
+          <RefreshCw className={cn('size-[14px]', reloading && 'animate-spin')} />
         </button>
 
         {/* Network Audit quick icon */}
@@ -420,7 +442,7 @@ export function MuseViewportHeader({
           <button
             type="button"
             disabled={auditing}
-            title="运行网络与防泄漏体检"
+            title="刷新代理状态与防泄漏体检（实时检测出口 IP 与延迟）"
             onClick={() => void handleAudit()}
             className="press-icon grid size-7 place-items-center rounded-[7px] text-ink-muted hover:bg-hover hover:text-status-online-ink"
           >

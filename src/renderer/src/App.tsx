@@ -19,8 +19,11 @@ function ToastStack() {
 
   if (toasts.length === 0) return null
 
+  // Anchored inside the sidebar column (bottom-left, above the sidebar footer): the native
+  // Muse WebContentsView covers the main area above HTML overlays, so top-right toasts were
+  // partially hidden behind it. The sidebar is pure DOM, so toasts here are always fully visible.
   return (
-    <div className="pointer-events-none fixed top-3 right-4 z-50 flex w-[340px] flex-col gap-2">
+    <div className="pointer-events-none fixed bottom-[46px] left-2 z-[70] flex max-h-[calc(100vh-64px)] w-[244px] flex-col gap-2 overflow-y-auto">
       {toasts.map((toast) => {
         const Icon =
           toast.tone === 'success'
@@ -49,9 +52,9 @@ function ToastStack() {
           >
             <Icon className="mt-0.5 size-4 shrink-0" />
             <div className="min-w-0 flex-1">
-              <div className="text-[12.5px] font-semibold text-ink">{toast.title}</div>
+              <div className="break-words text-[12.5px] font-semibold text-ink">{toast.title}</div>
               {toast.detail && (
-                <div className="mt-0.5 text-[11.5px] leading-4 text-ink-secondary">
+                <div className="mt-0.5 break-words text-[11.5px] leading-4 text-ink-secondary">
                   {toast.detail}
                 </div>
               )}

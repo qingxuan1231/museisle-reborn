@@ -6,6 +6,7 @@ import type {
   ProxySlot
 } from '@shared/types'
 import {
+  computeMenuPosition,
   computeSplitBounds,
   countryCodeToFlag,
   extractActiveMentionQuery,
@@ -307,12 +308,114 @@ describe('computeSplitBounds & shouldHideNativeViews', () => {
   })
 })
 
+describe('computeMenuPosition', () => {
+  const viewport = { width: 1200, height: 800 }
+  const menu = { width: 224, height: 360 }
+
+  it('opens below-left of the cursor when there is room', () => {
+    const pos = computeMenuPosition({ left: 120, top: 300, right: 120, bottom: 300 }, menu, viewport, {
+      align: 'left',
+      gap: 2
+    })
+    expect(pos).toEqual({ left: 120, top: 302, maxHeight: 490 })
+  })
+
+  it('clamps horizontally so the menu never overflows the right edge', () => {
+    const pos = computeMenuPosition({ left: 1100, top: 100, right: 1100, bottom: 100 }, menu, viewport, {
+      align: 'left'
+    })
+    expect(pos.left).toBe(1200 - 224 - 8)
+    expect(pos.left + menu.width).toBeLessThanOrEqual(viewport.width - 8)
+  })
+
+  it('right-aligns to a trigger button and flips above it when the bottom is too close', () => {
+    // Sidebar account button near the bottom: trigger bottom at 760, menu 360 tall → must flip above.
+    const anchor = { left: 20, top: 732, right: 248, bottom: 760 }
+    const pos = computeMenuPosition(anchor, menu, viewport, { align: 'right', gap: 6 })
+    expect(pos.left).toBe(248 - 224)
+    expect(pos.top).toBe(732 - 6 - 360)
+    expect(pos.top + menu.height).toBeLessThanOrEqual(viewport.height - 8)
+  })
+
+  it('caps maxHeight for internal scrolling when the menu is taller than the viewport', () => {
+    const tallMenu = { width: 224, height: 900 }
+    const pos = computeMenuPosition({ left: 100, top: 400, right: 100, bottom: 400 }, tallMenu, viewport)
+    expect(pos.top).toBe(8)
+    expect(pos.maxHeight).toBe(viewport.height - 8 - 8)
+  })
+})
+
 describe('getAvatarMeta', () => {
   it('strips Muse prefix for readable monograms and stays deterministic per seed', () => {
     const a = getAvatarMeta('Muse 架构审查', 'seed-1')
     const b = getAvatarMeta('Muse 架构审查', 'seed-1')
     expect(a).toEqual(b)
     expect(a.monogram).toBe('架')
+  })
+})
+
+describe('split view pinning semantics', () => {
+  const accounts = () => [
+    makeAccount({ id: 'a1', name: '白酥酥', visibility: 'standalone', createdAt: 100 }),
+    makeAccount({ id: 'a2', name: '黑酥酥', visibility: 'standalone', createdAt: 200 }),
+    makeAccount({ id: 'a3', name: '晚晴', visibility: 'standalone', createdAt: 300 }),
+    makeAccount({ id: 'a4', name: '玉米', visibility: 'standalone', createdAt: 400 })
+  ]
+
+  beforeEach(() => {
+    useAppStore.setState({
+      activeRoute: 'muse',
+      accounts: accounts(),
+      selectedAccountId: 'a4',
+      secondaryAccountId: null,
+      splitViewEnabled: false,
+      overlayLockCount: 0
+    })
+  })
+
+  it('pins the current page in the right pane when enabling split view; sidebar selection swaps only the other side', async () => {
+    await useAppStore.getState().toggleSplitView()
+    let s = useAppStore.getState()
+    expect(s.splitViewEnabled).toBe(true)
+    // 玉米是点击分屏开关时所在页面 → 固定在右侧；左侧自动配一个其他账号，可继续切换。
+    expect(s.secondaryAccountId).toBe('a4')
+    expect(s.selectedAccountId).toBe('a1')
+
+    s.selectAccount('a3')
+    s = useAppStore.getState()
+    expect(s.selectedAccountId).toBe('a3')
+    expect(s.secondaryAccountId).toBe('a4')
+    expect(s.splitViewEnabled).toBe(true)
+
+    // 关闭再开启：开启时所在页面（当前页 晚晴）成为新的固定页，另一侧取原来的固定页。
+    await s.toggleSplitView()
+    s = useAppStore.getState()
+    expect(s.splitViewEnabled).toBe(false)
+    expect(s.selectedAccountId).toBe('a3')
+    await s.toggleSplitView()
+    s = useAppStore.getState()
+    expect(s.splitViewEnabled).toBe(true)
+    expect(s.secondaryAccountId).toBe('a3')
+    expect(s.selectedAccountId).toBe('a4')
+  })
+
+  it('closes split view when clicking the pinned right-pane account in the sidebar', async () => {
+    await useAppStore.getState().toggleSplitView()
+    useAppStore.getState().selectAccount('a4')
+    const s = useAppStore.getState()
+    expect(s.selectedAccountId).toBe('a4')
+    expect(s.secondaryAccountId).toBeNull()
+    expect(s.splitViewEnabled).toBe(false)
+  })
+
+  it('swaps panes when pinning the current left page to the right via the account menu', async () => {
+    await useAppStore.getState().toggleSplitView()
+    // 当前：左 a1（白酥酥）可切换，右 a4（玉米）固定
+    await useAppStore.getState().setSecondaryAccount('a1')
+    const s = useAppStore.getState()
+    expect(s.splitViewEnabled).toBe(true)
+    expect(s.secondaryAccountId).toBe('a1')
+    expect(s.selectedAccountId).toBe('a4')
   })
 })
 

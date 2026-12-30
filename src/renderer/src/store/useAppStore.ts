@@ -27,7 +27,7 @@ import type {
 import { getMuseIsleApi } from '@/lib/ipcClient'
 import type { WorkspaceRoute } from '@/lib/uiHelpers'
 
-export type SettingsTab = 'orchestrator' | 'proxies' | 'mcp' | 'memory'
+export type SettingsTab = 'orchestrator' | 'proxies' | 'mcp' | 'memory' | 'about'
 
 export interface AccountModalState {
   open: boolean
@@ -564,35 +564,64 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   selectAccount: (accountId) => {
-    set((state) => ({
-      activeRoute: 'muse',
-      selectedAccountId: accountId,
-      secondaryAccountId: state.secondaryAccountId === accountId ? null : state.secondaryAccountId
-    }))
+    let closedPinnedPane = false
+    set((state) => {
+      const wasSecondary = state.secondaryAccountId === accountId
+      closedPinnedPane = wasSecondary
+      return {
+        activeRoute: 'muse',
+        selectedAccountId: accountId,
+        secondaryAccountId: wasSecondary ? null : state.secondaryAccountId,
+        // Clicking the account pinned on the right brings it to the main pane and closes split.
+        splitViewEnabled: wasSecondary ? false : state.splitViewEnabled
+      }
+    })
+    if (closedPinnedPane) {
+      const api = getMuseIsleApi()
+      if (api) {
+        void api.views
+          .setSplitLayout({ enabled: false, primaryAccountId: accountId, secondaryAccountId: null })
+          .catch(() => undefined)
+      }
+    }
   },
 
   toggleSplitView: async (force) => {
     const state = get()
     const nextEnabled = force ?? !state.splitViewEnabled
-    let nextSecondary = state.secondaryAccountId
+    let nextSelectedId = state.selectedAccountId
+    let nextSecondaryId = state.secondaryAccountId
 
     if (nextEnabled) {
-      if (!nextSecondary || nextSecondary === state.selectedAccountId) {
-        const candidate = state.accounts.find((a) => a.id !== state.selectedAccountId)
-        nextSecondary = candidate?.id ?? null
+      const currentId = state.selectedAccountId
+      if (!currentId) {
+        state.pushToast({
+          tone: 'info',
+          title: '请先打开一个 Muse 账号再开启左右双屏分栏'
+        })
+        return
       }
-      if (!nextSecondary) {
+      // 当前页（点击分屏开关时所在的页面）才是被固定的那一侧（右侧锚点）；
+      // 侧栏切换账号时替换的应该是左侧另一侧，而不是把当前页顶掉。
+      const partnerId =
+        nextSecondaryId && nextSecondaryId !== currentId
+          ? nextSecondaryId
+          : (state.accounts.find((a) => a.id !== currentId)?.id ?? null)
+      if (!partnerId) {
         state.pushToast({
           tone: 'info',
           title: '需要至少 2 个 Muse 账号才能开启双屏分栏'
         })
         return
       }
+      nextSelectedId = partnerId
+      nextSecondaryId = currentId
     }
 
     set({
+      selectedAccountId: nextSelectedId,
       splitViewEnabled: nextEnabled,
-      secondaryAccountId: nextEnabled ? nextSecondary : state.secondaryAccountId
+      secondaryAccountId: nextEnabled ? nextSecondaryId : state.secondaryAccountId
     })
 
     const api = getMuseIsleApi()
@@ -600,8 +629,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       await api.views
         .setSplitLayout({
           enabled: nextEnabled,
-          primaryAccountId: state.selectedAccountId,
-          secondaryAccountId: nextEnabled ? nextSecondary : null
+          primaryAccountId: nextSelectedId,
+          secondaryAccountId: nextEnabled ? nextSecondaryId : null
         })
         .catch(() => undefined)
     }
@@ -610,6 +639,26 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   setSecondaryAccount: async (accountId) => {
     const state = get()
     if (accountId && accountId === state.selectedAccountId) {
+      // 双屏已开启时，对左侧当前页选择「设为双屏右侧视图」= 把当前页固定到右侧，原右侧账号换到左侧。
+      if (state.splitViewEnabled && state.secondaryAccountId && state.secondaryAccountId !== accountId) {
+        const nextSelected = state.secondaryAccountId
+        set({
+          activeRoute: 'muse',
+          selectedAccountId: nextSelected,
+          secondaryAccountId: accountId
+        })
+        const api = getMuseIsleApi()
+        if (api) {
+          await api.views
+            .setSplitLayout({
+              enabled: true,
+              primaryAccountId: nextSelected,
+              secondaryAccountId: accountId
+            })
+            .catch(() => undefined)
+        }
+        return
+      }
       state.pushToast({
         tone: 'info',
         title: '该账号已在左侧主视图展示'

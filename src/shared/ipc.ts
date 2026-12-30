@@ -116,6 +116,13 @@ export const IPC_CHANNELS = {
     get: 'museisle:settings:get',
     update: 'museisle:settings:update'
   },
+  app: {
+    openExternal: 'museisle:app:open-external',
+    updateCheck: 'museisle:app:update-check',
+    updateDownload: 'museisle:app:update-download',
+    updateInstall: 'museisle:app:update-install',
+    updateCancel: 'museisle:app:update-cancel'
+  },
   events: {
     runtimeUpdated: 'museisle:event:runtime-updated',
     accountUpdated: 'museisle:event:account-updated',
@@ -124,7 +131,8 @@ export const IPC_CHANNELS = {
     roomMessage: 'museisle:event:room-message',
     mcpApprovalRequested: 'museisle:event:mcp-approval-requested',
     mcpStatusChanged: 'museisle:event:mcp-status-changed',
-    isolationAlert: 'museisle:event:isolation-alert'
+    isolationAlert: 'museisle:event:isolation-alert',
+    updateProgress: 'museisle:event:update-progress'
   }
 } as const
 
@@ -178,12 +186,68 @@ export interface McpClientSnippets {
   token: string
 }
 
+export type UpdateCheckStatus = 'update_available' | 'up_to_date' | 'no_release' | 'error'
+
+export interface UpdateCheckResult {
+  status: UpdateCheckStatus
+  currentVersion: string
+  latestVersion?: string
+  tagName?: string
+  releaseName?: string
+  releaseNotes?: string
+  assetName?: string
+  assetSize?: number
+  downloadUrl?: string
+  htmlUrl?: string
+  publishedAt?: string
+  message?: string
+}
+
+export type UpdateDownloadPhase =
+  | 'downloading'
+  | 'ready'
+  | 'installing'
+  | 'cancelled'
+  | 'error'
+
+export interface UpdateDownloadProgress {
+  phase: UpdateDownloadPhase
+  receivedBytes?: number
+  totalBytes?: number
+  percent?: number
+  filePath?: string
+  message?: string
+  /** Label of the download line currently used (e.g. `gh-proxy.com 国内镜像`). */
+  line?: string
+  /** 1-based attempt index and total attempts when falling back between lines. */
+  attempt?: number
+  totalAttempts?: number
+}
+
+export interface UpdateInstallResult {
+  started: boolean
+  error?: string
+}
+
 export interface MuseIsleApi {
   platform: string
   versions: {
     electron: string
     chrome: string
     node: string
+  }
+  /** App-level helpers (About page: open links, in-app update download & install). */
+  app: {
+    openExternal: (url: string) => Promise<boolean>
+    updateCheck: () => Promise<UpdateCheckResult>
+    updateDownload: (
+      downloadUrl: string,
+      assetName: string,
+      expectedSize?: number,
+      preferredLineId?: string
+    ) => Promise<UpdateDownloadProgress>
+    updateInstall: (filePath: string) => Promise<UpdateInstallResult>
+    updateCancel: () => Promise<void>
   }
   accounts: {
     list: () => Promise<MuseAccount[]>
@@ -299,6 +363,7 @@ export interface MuseIsleApi {
     onMcpApprovalRequested: (listener: (request: McpApprovalRequest) => void) => () => void
     onMcpStatusChanged: (listener: (status: McpServerStatus) => void) => () => void
     onIsolationAlert: (listener: (alert: IsolationAlertEvent) => void) => () => void
+    onUpdateProgress: (listener: (progress: UpdateDownloadProgress) => void) => () => void
   }
 }
 

@@ -7,7 +7,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
+import { ipcMain, shell, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
+import { isAllowedExternalUrl } from '@shared/appMeta'
 import { IPC_CHANNELS, type McpServerStatus } from '@shared/ipc'
 import { getSlotAssignedAccountIds } from '@shared/proxyPool'
 import { buildProxyUrl, normalizeProxyUrl, proxyEndpointIdentity } from '@shared/proxyUrl'
@@ -46,6 +47,7 @@ import type { OrchestratorEngine } from '../orchestrator/orchestratorEngine'
 import type { RoomEngine } from '../rooms/roomEngine'
 import type { AppStore } from '../store/appStore'
 import type { SecretStore } from '../store/secretStore'
+import type { AppUpdateService } from '../updater/updateService'
 
 export interface IpcHandlerDependencies {
   appStore: AppStore
@@ -59,6 +61,7 @@ export interface IpcHandlerDependencies {
   diarySummarizer: DiarySummarizer
   roomEngine: RoomEngine
   mcpServer: MuseIsleMcpServer
+  updateService: AppUpdateService
   getRuntimeStatus: () => RuntimeStatusSnapshot
   emitRuntimeUpdated: () => void
   emitAccountUpdated: (account: MuseAccount) => void
@@ -227,6 +230,7 @@ export function registerIpcHandlers(deps: IpcHandlerDependencies): () => void {
     diarySummarizer,
     roomEngine,
     mcpServer,
+    updateService,
     getRuntimeStatus,
     emitRuntimeUpdated,
     emitAccountUpdated,
@@ -339,7 +343,8 @@ export function registerIpcHandlers(deps: IpcHandlerDependencies): () => void {
   })
 
   handle(IPC_CHANNELS.accounts.networkAudit, async (_event, accountId: string) => {
-    return await runtime.getNetworkAudit(accountId)
+    // Live probe: refreshes exit IP / latency / proxy health instead of returning stale cached state.
+    return await runtime.refreshAccountStatus(accountId)
   })
 
   handle(IPC_CHANNELS.accounts.checkCollision, async (_event, accountId: string) => {
@@ -866,6 +871,46 @@ export function registerIpcHandlers(deps: IpcHandlerDependencies): () => void {
       ...next,
       orchestrator: decorateOrchestratorConfig(next.orchestrator)
     }
+  })
+
+  // ---------------------------------------------------------------------------
+  // App / About (open project & update links in the system browser)
+  // ---------------------------------------------------------------------------
+
+  handle(IPC_CHANNELS.app.openExternal, async (_event, url: string): Promise<boolean> => {
+    // Only project-owned links (repo / releases / upstream) may be opened from the renderer.
+    if (!isAllowedExternalUrl(url)) return false
+    try {
+      await shell.openExternal(url)
+      return true
+    } catch {
+      return false
+    }
+  })
+
+  // ---------------------------------------------------------------------------
+  // App / In-app update download & install
+  // ---------------------------------------------------------------------------
+
+  handle(IPC_CHANNELS.app.updateCheck, () => updateService.check())
+
+  handle(
+    IPC_CHANNELS.app.updateDownload,
+    (
+      _event,
+      downloadUrl: string,
+      assetName: string,
+      expectedSize?: number,
+      preferredLineId?: string
+    ) => updateService.download(downloadUrl, assetName, expectedSize, preferredLineId)
+  )
+
+  handle(IPC_CHANNELS.app.updateInstall, (_event, filePath: string) =>
+    updateService.install(filePath)
+  )
+
+  handle(IPC_CHANNELS.app.updateCancel, () => {
+    updateService.cancel()
   })
 
   return () => {
