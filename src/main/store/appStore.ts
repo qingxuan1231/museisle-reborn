@@ -67,6 +67,7 @@ export function createDefaultSettings(): AppSettings {
       maxAccountsPerProxy: DEFAULT_MAX_ACCOUNTS_PER_PROXY,
       staggerMinMs: 3000,
       staggerMaxMs: 12000,
+      windowAwayIdleMinutes: 10,
       enforceExitIpCheck: true,
       preLaunchProxyCheck: true,
       relayProxyEnabled: false,
@@ -337,6 +338,12 @@ function mergeSettings(raw: unknown): AppSettings {
         typeof isolation.staggerMaxMs === 'number' && isolation.staggerMaxMs >= 0
           ? Math.round(isolation.staggerMaxMs)
           : defaults.isolation.staggerMaxMs,
+      windowAwayIdleMinutes:
+        typeof isolation.windowAwayIdleMinutes === 'number' &&
+        Number.isFinite(isolation.windowAwayIdleMinutes) &&
+        isolation.windowAwayIdleMinutes >= 0
+          ? Math.max(0, Math.min(1440, Math.round(isolation.windowAwayIdleMinutes)))
+          : defaults.isolation.windowAwayIdleMinutes,
       enforceExitIpCheck:
         typeof isolation.enforceExitIpCheck === 'boolean'
           ? isolation.enforceExitIpCheck

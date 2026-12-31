@@ -172,7 +172,7 @@ npm run package:win  # Windows PowerShell: npm.cmd run package:win
 ## Architecture Overview
 
 ```text
-museisle/
+museisle-reborn/
 ├── src/
 │   ├── shared/                    # Shared TypeScript contracts, IPC channels, proxy pool logic
 │   │   ├── types.ts               # Core domain types (accounts, proxies, rooms, memory, MCP)

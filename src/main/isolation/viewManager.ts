@@ -15,7 +15,7 @@
 
 import { join } from 'node:path'
 import { session as electronSession, WebContentsView } from 'electron'
-import type { IsolationAlertEvent } from '@shared/ipc'
+import type { AccountDownloadProgress, AccountDownloadState, IsolationAlertEvent } from '@shared/ipc'
 import {
   BLOCKING_PROXY_RULE,
   buildProxyUrl,
@@ -38,7 +38,12 @@ import type {
 import { canInjectMuseBridge } from '../security/visibilityGuard'
 import type { AppStore } from '../store/appStore'
 import type { SecretStore } from '../store/secretStore'
-import { applyFingerprintViaCdp, detachFingerprintDebugger } from './fingerprintProfile'
+import {
+  applyFingerprintViaCdp,
+  detachFingerprintDebugger,
+  setFocusEmulationViaCdp,
+  dispatchWindowFocusEventViaCdp
+} from './fingerprintProfile'
 import { LocalProxyBridgeManager } from './localProxyBridge'
 import { attachOAuthPopupGuard, installSessionHeaderGuard } from './oauthGuard'
 import {
@@ -50,6 +55,7 @@ import { resolveConfiguredRelayProxy } from './systemProxy'
 import type {
   AccountRuntimeProvider,
   BrowserWindowLike,
+  DownloadItemLike,
   SessionLike,
   WebContentsLike,
   WebContentsViewLike
@@ -91,9 +97,38 @@ export interface ElectronIsolatedRuntimeOptions {
   onTeamViewLoaded?: (accountId: string, webContents: WebContentsLike) => void
   /** Read-only notification fired when any account view (`team` or `standalone`) finishes loading. */
   onViewLoaded?: (accountId: string, webContents: WebContentsLike) => void
+  /** Live progress for files downloaded from inside an account's Muse view. */
+  onDownloadProgress?: (progress: AccountDownloadProgress) => void
   /** Read-only notification fired when any account view navigates (including SPA in-page routes). */
   onViewNavigated?: (accountId: string, webContents: WebContentsLike, url: string) => void
   onViewDestroyed?: (accountId: string, webContentsId?: number) => void
+}
+
+interface TrackedNetworkDownload {
+  id: string
+  accountId: string
+  requestId: string
+  url: string
+  fileName: string
+  mimeType: string
+  receivedBytes: number
+  totalBytes: number
+  startedAt: number
+  lastSampleAt: number
+  lastSampleBytes: number
+  bytesPerSecond: number
+  lastEmitAt: number
+  finished: boolean
+  /** Wait for this many bytes before showing UI (avoids flashing on tiny unknown-length API calls). */
+  announceAfterBytes: number
+  announced: boolean
+}
+
+interface ProvisionalDomDownload {
+  id: string
+  fileName: string
+  startedAt: number
+  lastSeenAt: number
 }
 
 interface ManagedAccountView {
@@ -107,6 +142,12 @@ interface ManagedAccountView {
   proxyConfigKey: string
   loadedEntryUrl: boolean
   lastActiveAt: number
+  focusEmulationActive?: boolean
+  /** CDP-observed page-driven file transfers keyed by network requestId. */
+  networkDownloads?: Map<string, TrackedNetworkDownload>
+  networkDownloadWired?: boolean
+  /** Instant placeholder driven by Muse's visible "下载中……" button until a real transfer appears. */
+  domDownload?: ProvisionalDomDownload
 }
 
 interface PrepareAccountOptions {
@@ -118,6 +159,133 @@ interface PrepareAccountOptions {
 
 const RECOVERY_RETRY_BASE_MS = 3_000
 const RECOVERY_RETRY_MAX_MS = 30_000
+
+// Muse's React error boundary ("發生錯誤") can stay stuck after the network recovers because it
+// renders no retry control. Watch attached idle views for the exact boundary title and reload
+// that view automatically once the proxy is healthy again (with cooldown backoff).
+const PAGE_ERROR_WATCH_INTERVAL_MS = 3_000
+const PAGE_ERROR_RELOAD_COOLDOWN_MS = 25_000
+const PAGE_ERROR_MAX_RELOAD_COOLDOWN_MS = 120_000
+const PAGE_ERROR_BOUNDARY_SCRIPT = `(function () {
+  try {
+    var targets = ['發生錯誤', '发生错误', 'An error occurred', 'Something went wrong'];
+    function isVisible(el) {
+      if (!el) return false;
+      var r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return false;
+      var s = window.getComputedStyle(el);
+      return s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) !== 0;
+    }
+    function scanRoot(root) {
+      if (!root) return false;
+      // 1) Exact visible text nodes (covers leaves next to icons / nested wrappers).
+      try {
+        var ownerDoc = root.nodeType === 9 ? root : (root.ownerDocument || document);
+        var walker = ownerDoc.createTreeWalker(root, 4, null);
+        var node;
+        while ((node = walker.nextNode())) {
+          var txt = String(node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+          if (!txt || targets.indexOf(txt) === -1) continue;
+          if (isVisible(node.parentElement)) return true;
+        }
+      } catch (e) {}
+      if (!root.querySelectorAll) return false;
+      // 2) Leaf elements whose trimmed textContent matches.
+      var els = root.querySelectorAll('div,span,p,h1,h2,h3,h4,h5,h6,strong,button');
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (el.children && el.children.length > 0) continue;
+        var t = String(el.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (t && targets.indexOf(t) !== -1 && isVisible(el)) return true;
+      }
+      // 3) Recurse into open shadow roots and same-origin iframes.
+      var all = root.querySelectorAll('*');
+      for (var j = 0; j < all.length; j++) {
+        var child = all[j];
+        if (child.shadowRoot && scanRoot(child.shadowRoot)) return true;
+        if (child.tagName === 'IFRAME') {
+          try {
+            var doc = child.contentDocument;
+            if (doc && doc.documentElement && scanRoot(doc)) return true;
+          } catch (e2) {}
+        }
+      }
+      return false;
+    }
+    if (!document.documentElement) return false;
+    return scanRoot(document.documentElement);
+  } catch (err) {
+    return false;
+  }
+})()`
+
+// Muse previews fetch the file into memory first, flipping their button to "下载中……", and
+// only hand a Blob to Electron's download pipeline at the very end. Poll the visible download
+// button read-only so the app's progress strip appears the moment the user clicks, not when the
+// save dialog opens. This never injects or persists any script inside the page.
+const PAGE_DOWNLOAD_WATCH_INTERVAL_MS = 650
+const PAGE_DOWNLOAD_LINGER_MS = 1_800
+const PAGE_DOWNLOAD_WATCH_SCRIPT = `(function () {
+  try {
+    function isVisible(el) {
+      if (!el) return false;
+      var r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return false;
+      var s = window.getComputedStyle(el);
+      return s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) !== 0;
+    }
+    function normalize(value) {
+      return String(value || '').replace(/\\s+/g, ' ').trim();
+    }
+    function findFileName(el) {
+      var node = el;
+      for (var depth = 0; node && depth < 9; depth++, node = node.parentElement) {
+        var attr = node.getAttribute
+          ? (node.getAttribute('title') || node.getAttribute('download') || node.getAttribute('aria-label') || '')
+          : '';
+        var txt = normalize(attr + ' ' + (node.innerText || node.textContent || ''));
+        var m = txt.match(/[^\\s/\\\\<>:"|?*]+\\.(?:zip|rar|7z|tar|gz|tgz|pdf|csv|xlsx?|docx?|pptx?|txt|json|mp4|mov|png|jpe?g|webp)/i);
+        if (m && m[0]) return m[0];
+      }
+      return '';
+    }
+    function scanRoot(root) {
+      if (!root || !root.querySelectorAll) return null;
+      var els = root.querySelectorAll('button,[role="button"],a');
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        if (!isVisible(el)) continue;
+        var t = normalize(el.innerText || el.textContent);
+        if (!t || t.length > 28) continue;
+        if (/^(下载中|正在下载|Downloading)/i.test(t)) {
+          return { active: true, fileName: findFileName(el) };
+        }
+      }
+      var all = root.querySelectorAll('*');
+      for (var j = 0; j < all.length; j++) {
+        var child = all[j];
+        if (child.shadowRoot) {
+          var shadowHit = scanRoot(child.shadowRoot);
+          if (shadowHit) return shadowHit;
+        }
+        if (child.tagName === 'IFRAME') {
+          try {
+            var doc = child.contentDocument;
+            if (doc && doc.documentElement) {
+              var frameHit = scanRoot(doc);
+              if (frameHit) return frameHit;
+            }
+          } catch (e2) {}
+        }
+      }
+      return null;
+    }
+    if (!document.documentElement) return { active: false, fileName: '' };
+    return scanRoot(document.documentElement) || { active: false, fileName: '' };
+  } catch (err) {
+    return { active: false, fileName: '' };
+  }
+})()`
 
 /** Only http(s) URLs represent a real loaded page (ignore about:blank / chrome-error://). */
 function isWebUrl(url: string | undefined): url is string {
@@ -242,8 +410,21 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     url: string
   ) => void
   private readonly onViewDestroyed?: (accountId: string, webContentsId?: number) => void
+  private readonly onDownloadProgress?: (progress: AccountDownloadProgress) => void
 
   private hostWindow: BrowserWindowLike | null = null
+  private readonly downloadWiredSessions = new WeakSet<object>()
+  private downloadSeq = 0
+  private readonly activeDownloadItems = new Map<
+    string,
+    { accountId: string; item: DownloadItemLike }
+  >()
+  private readonly activeNetworkDownloads = new Map<
+    string,
+    { accountId: string; requestId: string; url: string }
+  >()
+  /** accountId + filename -> completion timestamp; used to merge the final blob/lib download with its network transfer. */
+  private readonly recentNetworkDownloadCompletions = new Map<string, number>()
   private readonly views = new Map<string, ManagedAccountView>()
   private readonly states = new Map<string, AccountRuntimeState>()
   private readonly preparing = new Map<string, Promise<AccountRuntimeSnapshot>>()
@@ -252,6 +433,16 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   private readonly prewarmTimers = new Set<ReturnType<typeof setTimeout>>()
   private readonly refreshInFlight = new Map<string, Promise<NetworkAuditSnapshot>>()
   private disposed = false
+  private hostWindowAway = false
+  private windowAwayIdleActive = false
+  private awayIdleTimer: ReturnType<typeof setTimeout> | null = null
+  private pageErrorWatchTimer: ReturnType<typeof setInterval> | null = null
+  private pageDownloadWatchTimer: ReturnType<typeof setInterval> | null = null
+  private pageDownloadScanInFlight = false
+  private readonly pageErrorSeen = new Map<string, number>()
+  private readonly pageErrorRecoveryAttempts = new Map<string, number>()
+  private readonly pageErrorCooldownUntil = new Map<string, number>()
+  private readonly domReadyWaiters = new Map<string, Set<(ready: boolean) => void>>()
 
   private splitLayout: SplitViewLayout = {
     enabled: false,
@@ -279,6 +470,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     this.onViewLoaded = options.onViewLoaded
     this.onViewNavigated = options.onViewNavigated
     this.onViewDestroyed = options.onViewDestroyed
+    this.onDownloadProgress = options.onDownloadProgress
   }
 
   attachWindow(window: BrowserWindowLike | null): void {
@@ -286,6 +478,13 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       this.detachAllFromWindow()
     }
     this.hostWindow = window
+    if (window) {
+      this.startPageErrorWatch()
+      this.startPageDownloadWatch()
+    } else {
+      this.stopPageErrorWatch()
+      this.stopPageDownloadWatch()
+    }
     this.syncAttachedViews()
   }
 
@@ -412,17 +611,32 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     // handler vetoes the reload.
     state.liveState = 'connecting'
     state.lastError = undefined
+    // Keep the native view attached during navigation (detaching stalls Chromium navigation);
+    // the header shows the animated loading indicator.
+    this.syncAttachedViews()
     this.emitRuntimeUpdated()
 
     managed.lastActiveAt = Date.now()
     const targetUrl = this.resolveReloadUrl(state.url, managed)
-    try {
-      await managed.view.webContents.loadURL(targetUrl)
+    const nav = await this.loadNavigationWithDomReady(
+      accountId,
+      managed.view.webContents,
+      targetUrl
+    )
+    if (nav.ok) {
       if (!managed.view.webContents.isDestroyed()) {
         state.url = managed.view.webContents.getURL() || targetUrl
       }
       this.markAccountLoadSucceeded(accountId)
-    } catch (err) {
+    } else if (nav.timedOut) {
+      if (state.liveState === 'connecting') {
+        state.lastError = '页面加载超时，正在自动重试'
+        state.liveState = 'error'
+        managed.loadedEntryUrl = false
+        this.scheduleRecoveryRetry(accountId)
+      }
+    } else if (nav.error !== undefined) {
+      const err = nav.error
       const errCode = (err as { errno?: number } | null)?.errno
       const errMessage = err instanceof Error ? err.message : String(err)
       if (errCode !== -3 && !errMessage.includes('ERR_ABORTED')) {
@@ -432,6 +646,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
         this.scheduleRecoveryRetry(accountId)
       }
     }
+    this.syncAttachedViews()
     this.emitRuntimeUpdated()
 
     // Also refresh exit IP / latency / proxy health in the background so status badges are live.
@@ -611,6 +826,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   async destroyAccountView(accountId: string): Promise<void> {
     this.resetRecoveryState(accountId)
     const managed = this.views.get(accountId)
+    this.cancelActiveDownloadsForAccount(accountId, managed)
     this.views.delete(accountId)
 
     if (managed) {
@@ -716,18 +932,199 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   }
 
   /**
+   * Scan visible attached views for Muse's stuck error-boundary UI. When an idle view shows the
+   * boundary twice in a row while its proxy is healthy, reload that view to remount the errored
+   * component. Busy/streaming views are never interrupted; repeated failures back off up to 2min.
+   */
+  async scanPageErrorsNow(): Promise<void> {
+    if (this.disposed) return
+    for (const accountId of Array.from(this.attachedViews)) {
+      const managed = this.views.get(accountId)
+      if (!managed || managed.view.webContents.isDestroyed()) continue
+      const account = this.store.getAccount(accountId)
+      const state = this.states.get(accountId)
+      if (!account || !state) continue
+      if (account.health === 'quarantined' || account.health === 'banned') continue
+      if (state.proxyStatus === 'error' || state.proxyStatus === 'blocked_fail_closed') continue
+      if (state.activeTaskId || state.queuedCount > 0) continue
+      if (
+        state.liveState === 'streaming' ||
+        state.liveState === 'waiting_approval' ||
+        state.liveState === 'connecting'
+      ) {
+        continue
+      }
+
+      const result = await this.evaluateInViewWithTimeout(
+        managed.view.webContents,
+        PAGE_ERROR_BOUNDARY_SCRIPT,
+        2_500
+      )
+      if (this.disposed) return
+
+      if (result !== true) {
+        this.pageErrorSeen.delete(accountId)
+        this.pageErrorRecoveryAttempts.delete(accountId)
+        this.pageErrorCooldownUntil.delete(accountId)
+        continue
+      }
+
+      const seen = (this.pageErrorSeen.get(accountId) ?? 0) + 1
+      this.pageErrorSeen.set(accountId, seen)
+      if (seen < 2) continue
+
+      const now = Date.now()
+      if (now < (this.pageErrorCooldownUntil.get(accountId) ?? 0)) continue
+      const attempts = this.pageErrorRecoveryAttempts.get(accountId) ?? 0
+      this.pageErrorSeen.set(accountId, 0)
+      this.pageErrorRecoveryAttempts.set(accountId, attempts + 1)
+      const cooldown = Math.min(
+        PAGE_ERROR_RELOAD_COOLDOWN_MS * (attempts + 1),
+        PAGE_ERROR_MAX_RELOAD_COOLDOWN_MS
+      )
+      this.pageErrorCooldownUntil.set(accountId, now + cooldown)
+      void this.reloadAccount(accountId).catch(() => undefined)
+    }
+  }
+
+  /**
+   * Read-only DOM watch for Muse's visible "下载中……" state. Used only to raise an immediate
+   * placeholder progress row on click; real network / will-download events replace it.
+   */
+  async scanPageDownloadsNow(): Promise<void> {
+    if (this.disposed || this.pageDownloadScanInFlight) return
+    this.pageDownloadScanInFlight = true
+    try {
+      for (const accountId of Array.from(this.attachedViews)) {
+        if (this.disposed) return
+        const managed = this.views.get(accountId)
+        if (!managed || !managed.loadedEntryUrl || managed.view.webContents.isDestroyed()) continue
+        const account = this.store.getAccount(accountId)
+        if (!account || account.health === 'quarantined' || account.health === 'banned') continue
+        const result = await this.evaluateInViewWithTimeout(
+          managed.view.webContents,
+          PAGE_DOWNLOAD_WATCH_SCRIPT,
+          1_200
+        )
+        if (!result || typeof result !== 'object') continue
+        const record = result as { active?: unknown; fileName?: unknown }
+        const active = Boolean(record.active)
+        const rawName = typeof record.fileName === 'string' ? record.fileName.trim() : ''
+        this.applyDomDownloadSignal(
+          accountId,
+          managed,
+          active,
+          rawName ? rawName.slice(0, 160) : ''
+        )
+      }
+    } finally {
+      this.pageDownloadScanInFlight = false
+    }
+  }
+
+  private applyDomDownloadSignal(
+    accountId: string,
+    managed: ManagedAccountView,
+    active: boolean,
+    fileName: string
+  ): void {
+    const now = Date.now()
+    const existing = managed.domDownload
+    if (active) {
+      if (!existing) {
+        const created: ProvisionalDomDownload = {
+          id: `dom:${accountId}:${now}:${++this.downloadSeq}`,
+          fileName: fileName || 'Muse 文件下载',
+          startedAt: now,
+          lastSeenAt: now
+        }
+        managed.domDownload = created
+        this.emitProvisionalDomState(accountId, created, 'progressing', now)
+        return
+      }
+      existing.lastSeenAt = now
+      if (fileName && fileName !== existing.fileName) {
+        existing.fileName = fileName
+        this.emitProvisionalDomState(accountId, existing, 'progressing', now)
+      }
+      return
+    }
+    if (!existing) return
+    if (now - existing.lastSeenAt < PAGE_DOWNLOAD_LINGER_MS) return
+    managed.domDownload = undefined
+    this.emitProvisionalDomState(accountId, existing, 'completed', now)
+  }
+
+  private emitProvisionalDomState(
+    accountId: string,
+    download: ProvisionalDomDownload,
+    state: AccountDownloadState,
+    updatedAt: number
+  ): void {
+    this.onDownloadProgress?.({
+      id: download.id,
+      accountId,
+      fileName: download.fileName,
+      receivedBytes: 0,
+      totalBytes: 0,
+      state,
+      updatedAt
+    })
+  }
+
+  private clearProvisionalDownload(accountId: string): void {
+    const managed = this.views.get(accountId)
+    if (managed?.domDownload) managed.domDownload = undefined
+  }
+
+  /**
+   * 客户端窗口离开/回到前台时触发的延迟闲置机制：
+   * 离开窗口后未置顶的暖视图先保持活跃 `windowAwayIdleMinutes` 分钟（0 立即闲置），
+   * 到点后才进入 Chromium 后台闲置节流；回到窗口立即恢复，置顶常驻账号永不受影响。
+   */
+  handleHostWindowFocusChanged(focused: boolean): void {
+    if (this.disposed) return
+    if (focused) {
+      this.hostWindowAway = false
+      this.cancelAwayIdleTimer()
+      this.windowAwayIdleActive = false
+      this.applyAllViewThrottlePolicies()
+      return
+    }
+
+    this.hostWindowAway = true
+    this.cancelAwayIdleTimer()
+    const delayMs = this.getWindowAwayIdleDelayMs()
+    if (delayMs <= 0) {
+      this.windowAwayIdleActive = true
+      this.applyAllViewThrottlePolicies()
+      return
+    }
+
+    // Grace period: keep everything awake, wait for the user-configured delay.
+    this.windowAwayIdleActive = false
+    this.applyAllViewThrottlePolicies()
+    this.awayIdleTimer = setTimeout(() => {
+      this.awayIdleTimer = null
+      if (this.disposed || !this.hostWindowAway) return
+      this.windowAwayIdleActive = true
+      this.applyAllViewThrottlePolicies()
+      this.emitRuntimeUpdated()
+    }, delayMs)
+    this.awayIdleTimer.unref?.()
+  }
+
+  /**
    * 置顶常驻热保活：
    * - pin 上时立即在后台预热该账号视图，并关闭 Chromium 后台节流，保证切走/隐藏后页面仍保持活跃；
    * - 取消 pin 时恢复默认节流策略，并允许下一次池溢出按 LRU 回收。
    */
   async handleAccountPinnedChanged(accountId: string, pinned: boolean): Promise<void> {
-    const managed = this.views.get(accountId)
-    if (managed && !managed.view.webContents.isDestroyed()) {
-      managed.view.webContents.setBackgroundThrottling?.(!pinned)
-    }
+    this.applyViewThrottlePolicy(accountId)
     if (pinned) {
       await this.warmPinnedAccount(accountId)
     } else {
+      this.applyViewThrottlePolicy(accountId)
       await this.evictWarmPoolIfNeeded()
     }
     this.emitRuntimeUpdated()
@@ -1096,6 +1493,12 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.cancelAwayIdleTimer()
+    this.stopPageErrorWatch()
+    this.stopPageDownloadWatch()
+    this.pageErrorSeen.clear()
+    this.pageErrorRecoveryAttempts.clear()
+    this.pageErrorCooldownUntil.clear()
     for (const timer of this.prewarmTimers) {
       clearTimeout(timer)
     }
@@ -1144,6 +1547,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
 
     // Ensure session header guard is installed (single unified onBeforeSendHeaders listener).
     installSessionHeaderGuard(ses, account.fingerprint)
+    this.wireSessionDownloadEvents(account.id, ses)
 
     // Recreate view if missing, destroyed, or if preload injection policy changed (team <-> standalone).
     let managed = this.views.get(account.id)
@@ -1192,19 +1596,38 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       state.liveState !== 'blocked'
     ) {
       managed.lastActiveAt = Date.now()
-      managed.view.webContents.setBackgroundThrottling?.(!account.pinned)
-      this.syncAttachedViews()
+      this.applyViewThrottlePolicy(account.id)
       const shouldNavigate = loadMuse && (opts?.forceReload || !managed.loadedEntryUrl)
+      if (shouldNavigate) {
+        // Keep the native view attached while navigating (Chromium stalls navigation on a
+        // detached WebContentsView); the header loading indicator shows progress.
+        state.liveState = 'connecting'
+        state.lastError = undefined
+      }
+      this.syncAttachedViews()
+      this.emitRuntimeUpdated()
       if (shouldNavigate && !managed.view.webContents.isDestroyed()) {
-        managed.loadedEntryUrl = true
         const targetUrl = opts?.forceReload ? this.resolveReloadUrl(state.url, managed) : MUSE_ENTRY_URL
-        try {
-          await managed.view.webContents.loadURL(targetUrl)
+        const nav = await this.loadNavigationWithDomReady(
+          account.id,
+          managed.view.webContents,
+          targetUrl
+        )
+        if (nav.ok) {
+          managed.loadedEntryUrl = true
           if (!managed.view.webContents.isDestroyed()) {
             state.url = managed.view.webContents.getURL() || targetUrl
           }
           this.markAccountLoadSucceeded(account.id)
-        } catch (err) {
+        } else if (nav.timedOut) {
+          if (state.liveState === 'connecting') {
+            state.lastError = '页面加载超时，正在自动重试'
+            state.liveState = 'error'
+            managed.loadedEntryUrl = false
+            this.scheduleRecoveryRetry(account.id)
+          }
+        } else if (nav.error !== undefined) {
+          const err = nav.error
           const errCode = (err as { errno?: number } | null)?.errno
           const errMessage = err instanceof Error ? err.message : String(err)
           if (errCode !== -3 && !errMessage.includes('ERR_ABORTED')) {
@@ -1214,8 +1637,12 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
             this.scheduleRecoveryRetry(account.id)
           }
         }
+        this.syncAttachedViews()
+        this.emitRuntimeUpdated()
       } else if (state.liveState === 'connecting') {
         state.liveState = 'idle'
+        this.syncAttachedViews()
+        this.emitRuntimeUpdated()
       }
       return this.getAccountRuntimeSnapshot(account.id)
     }
@@ -1223,6 +1650,8 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     // Step 1: Lock partition into BLOCKING_PROXY_RULE until proxy + egress verification succeed.
     state.liveState = 'connecting'
     state.checkedAt = Date.now()
+    this.syncAttachedViews()
+    this.emitRuntimeUpdated()
     if (account.strictProxyOnly) {
       await ses.setProxy({
         mode: 'fixed_servers',
@@ -1426,7 +1855,14 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       attachOAuthPopupGuard(view.webContents, {
         partition,
         fingerprint: account.fingerprint,
-        openExternal: this.deps.openExternal
+        openExternal: this.deps.openExternal,
+        downloadUrl: (url) => {
+          try {
+            ses.downloadURL?.(url)
+          } catch {
+            // Download URL routing is best-effort; default popup policy still applies.
+          }
+        }
       })
 
       // Electron 35 WebContentsView has no committed renderer frame until an initial document loads.
@@ -1456,33 +1892,46 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       state.cdpFingerprintApplied = fpRes.applied
 
       this.wireWebContentsEvents(account.id, view.webContents, wantBridge)
+      this.wireViewNetworkDownloads(managed)
     } else {
       managed.proxyReady = true
       managed.proxyConfigKey = proxyConfigKey
       managed.lastActiveAt = Date.now()
     }
 
-    // Keep pinned accounts unthrottled in the background; unpinned warm views use Chromium defaults.
-    managed.view.webContents.setBackgroundThrottling?.(!account.pinned)
+    // Pinned accounts stay awake; non-pinned views only idle after the configured away delay.
+    this.applyViewThrottlePolicy(account.id)
 
-    // Attach the view immediately before awaiting `loadURL(MUSE_ENTRY_URL)` so Chromium
-    // renders progressively instead of keeping the user stuck on a static placeholder.
+    // Attach the view before awaiting `loadURL(MUSE_ENTRY_URL)`: Chromium needs the view attached
+    // to actually progress the navigation (a detached WebContentsView never finishes loading).
     this.syncAttachedViews()
     this.emitRuntimeUpdated()
 
     // Step 6: Load https://muse.ai ONLY after proxyReady + verification pass.
     const shouldLoad = loadMuse && (opts?.forceReload || !managed.loadedEntryUrl)
     if (shouldLoad && !managed.view.webContents.isDestroyed()) {
-      managed.loadedEntryUrl = true
       const targetUrl = opts?.forceReload ? this.resolveReloadUrl(state.url, managed) : MUSE_ENTRY_URL
-      try {
-        await managed.view.webContents.loadURL(targetUrl)
+      const nav = await this.loadNavigationWithDomReady(
+        account.id,
+        managed.view.webContents,
+        targetUrl
+      )
+      if (nav.ok) {
+        managed.loadedEntryUrl = true
         if (!managed.view.webContents.isDestroyed()) {
           state.url = managed.view.webContents.getURL() || targetUrl
         }
         this.markAccountLoadSucceeded(account.id)
-      } catch (err) {
+      } else if (nav.timedOut) {
+        if (state.liveState === 'connecting') {
+          state.lastError = '页面加载超时，正在自动重试'
+          state.liveState = 'error'
+          managed.loadedEntryUrl = false
+          this.scheduleRecoveryRetry(account.id)
+        }
+      } else if (nav.error !== undefined) {
         // Ignore benign ERR_ABORTED (-3) caused by normal site redirects (e.g. muse.ai -> auth.muse.ai).
+        const err = nav.error
         const errCode = (err as { errno?: number } | null)?.errno
         const errMessage = err instanceof Error ? err.message : String(err)
         if (errCode !== -3 && !errMessage.includes('ERR_ABORTED')) {
@@ -1495,6 +1944,8 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     } else if (!opts?.forceReload && state.liveState === 'connecting') {
       state.liveState = 'idle'
     }
+    this.syncAttachedViews()
+    this.emitRuntimeUpdated()
 
     return this.getAccountRuntimeSnapshot(account.id)
   }
@@ -1511,6 +1962,33 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       evt?.preventDefault?.()
     })
 
+    // Some pages never fire `did-finish-load` promptly (long-lived requests), so clear the
+    // connecting state once the real document is parsed. Crucially this must inspect the live
+    // document URL: `webContents.getURL()` can already report the *pending* URL while the initial
+    // `about:blank` document fires its own `dom-ready`, which would mark loading complete while
+    // the view is still blank.
+    webContents.on('dom-ready', () => {
+      if (webContents.isDestroyed()) return
+      const state = this.getOrCreateState(accountId)
+      if (state.liveState !== 'connecting') return
+      if (typeof webContents.executeJavaScript !== 'function') return
+      void webContents
+        .executeJavaScript<string>('String(window.location && window.location.href || "")', true)
+        .then((href) => {
+          if (webContents.isDestroyed()) return
+          if (!isWebUrl(href) || href.startsWith('chrome-error')) return
+          const current = this.getOrCreateState(accountId)
+          if (current.liveState !== 'connecting') return
+          current.url = href
+          current.lastError = undefined
+          this.markAccountLoadSucceeded(accountId)
+          this.syncAttachedViews()
+          this.emitRuntimeUpdated()
+          this.notifyDomReady(accountId)
+        })
+        .catch(() => undefined)
+    })
+
     // `did-finish-load` also fires after a failed main-frame navigation (Chromium error page),
     // so success state is only finalized by `did-navigate` (which never fires for error pages).
     webContents.on('did-finish-load', () => {
@@ -1525,6 +2003,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
         this.onTeamViewLoaded?.(accountId, webContents)
       }
       this.onViewLoaded?.(accountId, webContents)
+      this.syncAttachedViews()
       this.emitRuntimeUpdated()
     })
 
@@ -1582,6 +2061,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
           managed.loadedEntryUrl = false
         }
         this.scheduleRecoveryRetry(accountId)
+        this.syncAttachedViews()
         this.emitRuntimeUpdated()
       }
     )
@@ -1590,6 +2070,56 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   // ---------------------------------------------------------------------------
   // Reload targeting, load-success reconciliation, and automatic recovery retries
   // ---------------------------------------------------------------------------
+
+  /** Wait until the page fires `dom-ready` (or timeout), used to avoid UI stuck on `connecting`. */
+  private waitForDomReady(accountId: string, timeoutMs: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      let set = this.domReadyWaiters.get(accountId)
+      if (!set) {
+        set = new Set()
+        this.domReadyWaiters.set(accountId, set)
+      }
+      const bucket = set
+      let timer: ReturnType<typeof setTimeout>
+      const done = (ready: boolean): void => {
+        clearTimeout(timer)
+        bucket.delete(done)
+        if (bucket.size === 0) this.domReadyWaiters.delete(accountId)
+        resolve(ready)
+      }
+      timer = setTimeout(() => done(false), timeoutMs)
+      timer.unref?.()
+      bucket.add(done)
+    })
+  }
+
+  private notifyDomReady(accountId: string): void {
+    const set = this.domReadyWaiters.get(accountId)
+    if (!set) return
+    for (const resolve of Array.from(set)) resolve(true)
+  }
+
+  /**
+   * Start a navigation and resolve as soon as either loadURL settles or the DOM is ready.
+   * Muse keeps long-lived subresources open so Electron's loadURL promise can stay pending long
+   * after the page is visible; waiting on DOM ready keeps the loading UI and IPC from sticking.
+   */
+  private async loadNavigationWithDomReady(
+    accountId: string,
+    webContents: WebContentsLike,
+    targetUrl: string,
+    timeoutMs = 20_000
+  ): Promise<{ ok: boolean; timedOut?: boolean; error?: unknown }> {
+    const domReady = this.waitForDomReady(accountId, timeoutMs).then((ready) => ({
+      ok: ready,
+      timedOut: !ready
+    }))
+    const load = webContents
+      .loadURL(targetUrl)
+      .then(() => ({ ok: true as const }))
+      .catch((error: unknown) => ({ ok: false as const, error }))
+    return await Promise.race([load, domReady])
+  }
 
   /** Pick the URL to re-open on reload: current page, last known web URL, or the Muse entry URL. */
   private resolveReloadUrl(lastKnownUrl: string | undefined, managed: ManagedAccountView): string {
@@ -1601,7 +2131,12 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
 
   private markAccountLoadSucceeded(accountId: string): void {
     const managed = this.views.get(accountId)
-    if (managed) managed.loadedEntryUrl = true
+    if (managed) {
+      managed.loadedEntryUrl = true
+      // A committed navigation may reset CDP focus emulation; re-apply the keep-awake policy.
+      managed.focusEmulationActive = undefined
+      this.applyViewThrottlePolicy(accountId)
+    }
     const state = this.states.get(accountId)
     if (state) {
       state.lastError = undefined
@@ -1696,6 +2231,484 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     // Auto-rebuild the bridge + session proxy in the background (bounded backoff).
     this.scheduleRecoveryRetry(accountId)
     this.emitRuntimeUpdated()
+  }
+
+  /**
+   * Observe downloads started inside an account's Muse view and forward throttled
+   * progress to the renderer. Read-only: never injects scripts or DOM into standalone views,
+   * and leaves Electron's default save path untouched.
+   */
+  private wireSessionDownloadEvents(accountId: string, ses: SessionLike): void {
+    if (!ses.on || this.downloadWiredSessions.has(ses as object)) return
+    this.downloadWiredSessions.add(ses as object)
+
+    ses.on('will-download', (_event, item: DownloadItemLike) => {
+      if (!item || typeof item.on !== 'function' || typeof item.once !== 'function') return
+      this.clearProvisionalDownload(accountId)
+      const safeText = (getter: () => string): string => {
+        try {
+          return getter() || ''
+        } catch {
+          return ''
+        }
+      }
+      const initialFileName = safeText(() => item.getFilename()) || '未命名文件'
+      // Muse often downloads the file into memory first (tracked via CDP below) and only then
+      // hands a Blob to the browser download pipeline. Skip the duplicate completed entry.
+      if (this.consumeRecentNetworkDownload(accountId, initialFileName)) return
+
+      const downloadId = `dl:${accountId}:${Date.now()}:${++this.downloadSeq}`
+      const startedAt = Date.now()
+      let lastEmitAt = 0
+      let lastSampleAt = startedAt
+      let lastBytes = this.safeDownloadBytes(item, 'received')
+      let bytesPerSecond = 0
+      let finished = false
+      this.activeDownloadItems.set(downloadId, { accountId, item })
+
+      const emit = (state: AccountDownloadState, force = false): void => {
+        if (finished && !force) return
+        const now = Date.now()
+        if (!force && now - lastEmitAt < 150) return
+        const receivedBytes = this.safeDownloadBytes(item, 'received')
+        const totalBytes = this.safeDownloadBytes(item, 'total')
+        const sampleDeltaMs = now - lastSampleAt
+        if (sampleDeltaMs >= 300) {
+          const deltaBytes = receivedBytes - lastBytes
+          if (deltaBytes > 0) {
+            const instant = (deltaBytes / sampleDeltaMs) * 1000
+            bytesPerSecond =
+              bytesPerSecond > 0 ? bytesPerSecond * 0.35 + instant * 0.65 : instant
+          } else if (state !== 'progressing') {
+            bytesPerSecond = 0
+          }
+          lastBytes = receivedBytes
+          lastSampleAt = now
+        }
+        lastEmitAt = now
+        const percent =
+          totalBytes > 0
+            ? Math.max(0, Math.min(100, Math.round((receivedBytes / totalBytes) * 100)))
+            : undefined
+        const progress: AccountDownloadProgress = {
+          id: downloadId,
+          accountId,
+          fileName: safeText(() => item.getFilename()) || '未命名文件',
+          receivedBytes,
+          totalBytes,
+          percent,
+          bytesPerSecond: state === 'progressing' && bytesPerSecond > 0 ? Math.round(bytesPerSecond) : undefined,
+          state,
+          savePath: safeText(() => item.getSavePath()) || undefined,
+          updatedAt: now
+        }
+        this.onDownloadProgress?.(progress)
+      }
+
+      item.on('updated', (_event: unknown, state: unknown) => {
+        emit(state === 'interrupted' ? 'interrupted' : 'progressing')
+      })
+      item.once('done', (_event: unknown, state: unknown) => {
+        finished = true
+        this.activeDownloadItems.delete(downloadId)
+        const finalState: AccountDownloadState =
+          state === 'completed' ? 'completed' : state === 'cancelled' ? 'cancelled' : 'interrupted'
+        emit(finalState, true)
+      })
+      // Emit immediately so the filename and size appear before the first chunk lands.
+      emit('progressing', true)
+    })
+  }
+
+  private safeDownloadBytes(item: DownloadItemLike, kind: 'received' | 'total'): number {
+    try {
+      const value = kind === 'received' ? item.getReceivedBytes() : item.getTotalBytes()
+      return Number.isFinite(value) && value > 0 ? Math.round(value) : 0
+    } catch {
+      return 0
+    }
+  }
+
+  private consumeRecentNetworkDownload(accountId: string, fileName: string): boolean {
+    const now = Date.now()
+    const key = `${accountId}::${fileName.toLowerCase()}`
+    const exact = this.recentNetworkDownloadCompletions.get(key)
+    if (exact !== undefined && now - exact < 60_000) {
+      this.recentNetworkDownloadCompletions.delete(key)
+      return true
+    }
+    // Fallback when the Blob save uses a different display name than the fetched URL/header.
+    for (const [entryKey, ts] of this.recentNetworkDownloadCompletions) {
+      if (entryKey.startsWith(`${accountId}::`) && now - ts < 20_000) {
+        this.recentNetworkDownloadCompletions.delete(entryKey)
+        return true
+      }
+    }
+    return false
+  }
+
+  private recordNetworkDownloadCompletion(tracker: TrackedNetworkDownload): void {
+    const now = Date.now()
+    this.recentNetworkDownloadCompletions.set(
+      `${tracker.accountId}::${tracker.fileName.toLowerCase()}`,
+      now
+    )
+    for (const [key, ts] of this.recentNetworkDownloadCompletions) {
+      if (now - ts > 120_000) this.recentNetworkDownloadCompletions.delete(key)
+    }
+  }
+
+  /**
+   * Observe page-driven file transfers (fetch/XHR into memory, then Blob save) via the CDP
+   * Network domain. Muse's own preview "下载中……" uses such a fetch, so Electron's
+   * `will-download` only fires at the very end; this lets the app bar show real progress,
+   * size and speed while bytes are actually flowing, without injecting scripts into the page.
+   */
+  private wireViewNetworkDownloads(managed: ManagedAccountView): void {
+    if (managed.networkDownloadWired) return
+    const dbg = managed.view.webContents.debugger
+    if (!dbg || typeof dbg.on !== 'function') return
+    managed.networkDownloadWired = true
+    managed.networkDownloads = managed.networkDownloads ?? new Map()
+    dbg.on('message', (_event, method, params) => {
+      if (typeof method !== 'string' || !params || typeof params !== 'object') return
+      try {
+        this.handleNetworkDownloadCdpEvent(managed, method, params)
+      } catch {
+        // Network observation must never break page loading.
+      }
+    })
+    void dbg.sendCommand('Network.enable', {}).catch(() => undefined)
+  }
+
+  private handleNetworkDownloadCdpEvent(
+    managed: ManagedAccountView,
+    method: string,
+    params: Record<string, unknown>
+  ): void {
+    const map = managed.networkDownloads
+    if (!map) return
+    const requestId = typeof params.requestId === 'string' ? params.requestId : ''
+    if (!requestId) return
+
+    if (method === 'Network.responseReceived') {
+      if (map.has(requestId)) return
+      const response =
+        params.response && typeof params.response === 'object'
+          ? (params.response as Record<string, unknown>)
+          : undefined
+      if (!response) return
+      const status = Number(response.status ?? 0)
+      if (Number.isFinite(status) && status >= 400) return
+      const url = String(response.url ?? '')
+      if (!url || url.startsWith('blob:') || url.startsWith('data:')) return
+      const mimeType = String(response.mimeType ?? '').toLowerCase()
+      const headers =
+        response.headers && typeof response.headers === 'object'
+          ? (response.headers as Record<string, unknown>)
+          : {}
+      const getHeader = (name: string): string => {
+        const target = name.toLowerCase()
+        for (const key of Object.keys(headers)) {
+          if (key.toLowerCase() === target) return String(headers[key] ?? '')
+        }
+        return ''
+      }
+      const disposition = getHeader('content-disposition')
+      const contentLength = this.parsePositiveInt(getHeader('content-length'))
+      const resourceType = String(params.type ?? '')
+      if (
+        !this.isLikelyPageDownload(url, mimeType, disposition, contentLength, resourceType)
+      ) {
+        return
+      }
+      const now = Date.now()
+      const tracker: TrackedNetworkDownload = {
+        id: `net:${managed.accountId}:${now}:${++this.downloadSeq}`,
+        accountId: managed.accountId,
+        requestId,
+        url,
+        fileName: this.deriveNetworkDownloadFileName(url, disposition),
+        mimeType,
+        receivedBytes: 0,
+        totalBytes: contentLength,
+        startedAt: now,
+        lastSampleAt: now,
+        lastSampleBytes: 0,
+        bytesPerSecond: 0,
+        lastEmitAt: 0,
+        finished: false,
+        announceAfterBytes: this.shouldDeferNetworkDownloadAnnouncement(
+          url,
+          mimeType,
+          disposition,
+          contentLength
+        )
+          ? 128 * 1024
+          : 0,
+        announced: false
+      }
+      map.set(requestId, tracker)
+      this.activeNetworkDownloads.set(tracker.id, {
+        accountId: tracker.accountId,
+        requestId,
+        url
+      })
+      if (tracker.announceAfterBytes === 0) {
+        this.clearProvisionalDownload(tracker.accountId)
+        this.emitNetworkDownload(tracker, 'progressing', true)
+      }
+      return
+    }
+
+    const tracker = map.get(requestId)
+    if (!tracker) return
+
+    if (method === 'Network.dataReceived') {
+      const chunk = Number(params.dataLength ?? params.encodedDataLength ?? 0)
+      if (Number.isFinite(chunk) && chunk > 0) {
+        tracker.receivedBytes += Math.round(chunk)
+      }
+      if (!tracker.announced) {
+        if (tracker.receivedBytes < tracker.announceAfterBytes) return
+        tracker.announced = true
+        this.clearProvisionalDownload(tracker.accountId)
+        this.emitNetworkDownload(tracker, 'progressing', true)
+        return
+      }
+      this.emitNetworkDownload(tracker, 'progressing', false)
+      return
+    }
+
+    if (method === 'Network.loadingFinished') {
+      const finalLength = Number(params.encodedDataLength ?? 0)
+      if (Number.isFinite(finalLength) && finalLength > tracker.receivedBytes) {
+        tracker.receivedBytes = Math.round(finalLength)
+      }
+      if (tracker.totalBytes <= 0 && tracker.receivedBytes > 0) {
+        tracker.totalBytes = tracker.receivedBytes
+      }
+      tracker.finished = true
+      if (!tracker.announced && tracker.receivedBytes < tracker.announceAfterBytes) {
+        // Small unknown-length API response: not a real file download.
+        this.activeNetworkDownloads.delete(tracker.id)
+        map.delete(requestId)
+        return
+      }
+      tracker.announced = true
+      this.clearProvisionalDownload(tracker.accountId)
+      this.recordNetworkDownloadCompletion(tracker)
+      this.emitNetworkDownload(tracker, 'completed', true)
+      this.activeNetworkDownloads.delete(tracker.id)
+      map.delete(requestId)
+      return
+    }
+
+    if (method === 'Network.loadingFailed') {
+      tracker.finished = true
+      if (tracker.announced || tracker.receivedBytes >= tracker.announceAfterBytes) {
+        tracker.announced = true
+        this.emitNetworkDownload(tracker, Boolean(params.canceled) ? 'cancelled' : 'interrupted', true)
+      }
+      this.activeNetworkDownloads.delete(tracker.id)
+      map.delete(requestId)
+    }
+  }
+
+  private shouldDeferNetworkDownloadAnnouncement(
+    url: string,
+    mimeType: string,
+    disposition: string,
+    contentLength: number
+  ): boolean {
+    if (contentLength > 0) return false
+    if (disposition && /attachment/i.test(disposition)) return false
+    if (/(zip|rar|7z|tar|gzip|octet-stream|compressed|x-binary|binary|x-download)/i.test(mimeType)) {
+      return false
+    }
+    return /(?:^|[/?&_.-])(download|export|attachment|archive)(?:[/?&=._-]|$)/i.test(url)
+  }
+
+  private cancelActiveDownloadsForAccount(
+    accountId: string,
+    managed?: ManagedAccountView
+  ): void {
+    if (managed?.domDownload) {
+      const provisional = managed.domDownload
+      managed.domDownload = undefined
+      this.emitProvisionalDomState(accountId, provisional, 'cancelled', Date.now())
+    }
+    for (const [id, entry] of Array.from(this.activeDownloadItems)) {
+      if (entry.accountId !== accountId) continue
+      this.activeDownloadItems.delete(id)
+      try {
+        entry.item.cancel?.()
+      } catch {
+        // ignore
+      }
+    }
+    if (managed?.networkDownloads) {
+      for (const tracker of managed.networkDownloads.values()) {
+        if (tracker.finished) continue
+        tracker.finished = true
+        this.emitNetworkDownload(tracker, 'cancelled', true)
+      }
+      managed.networkDownloads.clear()
+    }
+    for (const [id, entry] of Array.from(this.activeNetworkDownloads)) {
+      if (entry.accountId === accountId) this.activeNetworkDownloads.delete(id)
+    }
+  }
+
+  private isLikelyPageDownload(
+    url: string,
+    mimeType: string,
+    disposition: string,
+    contentLength: number,
+    resourceType: string
+  ): boolean {
+    if (disposition && /attachment/i.test(disposition)) return true
+    if (/\.(mp4|webm|mov|mkv|mp3|wav|flac|ogg|m4a|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|css|m?js)(?:$|[?#])/i.test(url)) {
+      return false
+    }
+    const binaryMime =
+      /(zip|rar|7z|tar|gzip|octet-stream|compressed|x-binary|binary|x-download)/i.test(mimeType)
+    const textualMime = /(json|text\/|javascript|ecmascript|html|x-www-form-urlencoded)/i.test(
+      mimeType
+    )
+    const downloadishUrl =
+      /(?:^|[/?&_.-])(download|export|attachment|archive)(?:[/?&=._-]|$)/i.test(url) ||
+      /\.(zip|rar|7z|tar|gz|tgz|pdf|csv|xlsx?|docx?|pptx?)(?:$|[?#])/i.test(url)
+    const xhrLike =
+      resourceType === '' || resourceType === 'XHR' || resourceType === 'Fetch' || resourceType === 'Other'
+    if (!xhrLike) return false
+    if (binaryMime) {
+      return contentLength === 0 || contentLength >= 128 * 1024
+    }
+    if (textualMime) return false
+    // Unknown-length chunked transfers are allowed here and stay hidden until >= 128 KiB arrives.
+    return downloadishUrl && (contentLength === 0 || contentLength >= 128 * 1024)
+  }
+
+  private parsePositiveInt(raw: string): number {
+    const value = Number.parseInt(raw.trim(), 10)
+    return Number.isFinite(value) && value > 0 ? value : 0
+  }
+
+  private deriveNetworkDownloadFileName(url: string, disposition: string): string {
+    const decode = (value: string): string => {
+      const cleaned = value.trim().replace(/^"|"$/g, '')
+      try {
+        return decodeURIComponent(cleaned)
+      } catch {
+        return cleaned
+      }
+    }
+    const utf8Match = /filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)/i.exec(disposition)
+    if (utf8Match?.[1]) {
+      const name = decode(utf8Match[1])
+      if (name) return name
+    }
+    const plainMatch = /filename\s*=\s*"?([^";]+)"?/i.exec(disposition)
+    if (plainMatch?.[1]) {
+      const name = decode(plainMatch[1])
+      if (name) return name
+    }
+    try {
+      const parsed = new URL(url)
+      const segment = parsed.pathname.split('/').filter(Boolean).pop()
+      if (segment) {
+        const name = decode(segment)
+        if (name) return name
+      }
+    } catch {
+      // ignore malformed URL
+    }
+    return 'Muse 下载文件'
+  }
+
+  private emitNetworkDownload(
+    tracker: TrackedNetworkDownload,
+    state: AccountDownloadState,
+    force: boolean
+  ): void {
+    if (tracker.finished && !force) return
+    const now = Date.now()
+    if (!force && now - tracker.lastEmitAt < 160) return
+    const sampleDeltaMs = now - tracker.lastSampleAt
+    if (sampleDeltaMs >= 300) {
+      const delta = tracker.receivedBytes - tracker.lastSampleBytes
+      if (delta > 0) {
+        const instant = (delta / sampleDeltaMs) * 1000
+        tracker.bytesPerSecond =
+          tracker.bytesPerSecond > 0
+            ? tracker.bytesPerSecond * 0.35 + instant * 0.65
+            : instant
+      } else if (state !== 'progressing') {
+        tracker.bytesPerSecond = 0
+      }
+      tracker.lastSampleBytes = tracker.receivedBytes
+      tracker.lastSampleAt = now
+    }
+    tracker.lastEmitAt = now
+    const totalBytes = tracker.totalBytes
+    const percent =
+      totalBytes > 0
+        ? Math.max(0, Math.min(100, Math.round((tracker.receivedBytes / totalBytes) * 100)))
+        : undefined
+    this.onDownloadProgress?.({
+      id: tracker.id,
+      accountId: tracker.accountId,
+      fileName: tracker.fileName,
+      receivedBytes: tracker.receivedBytes,
+      totalBytes,
+      percent,
+      bytesPerSecond:
+        state === 'progressing' && tracker.bytesPerSecond > 0
+          ? Math.round(tracker.bytesPerSecond)
+          : undefined,
+      state,
+      updatedAt: now
+    })
+  }
+
+  /** Cancel an Electron download item or an in-flight page fetch tracked via CDP. */
+  async cancelDownload(accountId: string, downloadId: string): Promise<boolean> {
+    const activeItem = this.activeDownloadItems.get(downloadId)
+    if (activeItem && activeItem.accountId === accountId) {
+      try {
+        activeItem.item.cancel?.()
+      } catch {
+        // ignore cancel failures on already-finished items
+      }
+      return true
+    }
+    const managedForProvisional = this.views.get(accountId)
+    if (managedForProvisional?.domDownload?.id === downloadId) {
+      const provisional = managedForProvisional.domDownload
+      managedForProvisional.domDownload = undefined
+      this.emitProvisionalDomState(accountId, provisional, 'cancelled', Date.now())
+      // The page is still assembling the file in memory; reload to abort its fetch and reset
+      // the stuck "下载中……" button state.
+      await this.reloadAccount(accountId).catch(() => undefined)
+      return true
+    }
+    const activeNet = this.activeNetworkDownloads.get(downloadId)
+    if (activeNet && activeNet.accountId === accountId) {
+      const managed = this.views.get(accountId)
+      const tracker = managed?.networkDownloads?.get(activeNet.requestId)
+      if (tracker) {
+        tracker.finished = true
+        managed?.networkDownloads?.delete(activeNet.requestId)
+        this.emitNetworkDownload(tracker, 'cancelled', true)
+      }
+      this.activeNetworkDownloads.delete(downloadId)
+      // Muse keeps the in-memory fetch running until the page is torn down; reloading stops
+      // the transfer through the port and resets its stuck "下载中……" button state.
+      await this.reloadAccount(accountId)
+      return true
+    }
+    return false
   }
 
   private async applyFailClosedProxy(
@@ -1795,6 +2808,133 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     return normalized
   }
 
+  private startPageErrorWatch(): void {
+    if (this.pageErrorWatchTimer || this.disposed) return
+    this.pageErrorWatchTimer = setInterval(() => {
+      void this.scanPageErrorsNow().catch(() => undefined)
+    }, PAGE_ERROR_WATCH_INTERVAL_MS)
+    this.pageErrorWatchTimer.unref?.()
+  }
+
+  private stopPageErrorWatch(): void {
+    if (this.pageErrorWatchTimer) {
+      clearInterval(this.pageErrorWatchTimer)
+      this.pageErrorWatchTimer = null
+    }
+  }
+
+  private startPageDownloadWatch(): void {
+    if (this.pageDownloadWatchTimer || this.disposed) return
+    this.pageDownloadWatchTimer = setInterval(() => {
+      void this.scanPageDownloadsNow().catch(() => undefined)
+    }, PAGE_DOWNLOAD_WATCH_INTERVAL_MS)
+    this.pageDownloadWatchTimer.unref?.()
+  }
+
+  private stopPageDownloadWatch(): void {
+    if (this.pageDownloadWatchTimer) {
+      clearInterval(this.pageDownloadWatchTimer)
+      this.pageDownloadWatchTimer = null
+    }
+  }
+
+  private evaluateInViewWithTimeout(
+    webContents: WebContentsLike,
+    script: string,
+    timeoutMs: number
+  ): Promise<unknown> {
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (value: unknown): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(value)
+      }
+      const timer = setTimeout(() => finish(undefined), timeoutMs)
+      timer.unref?.()
+      try {
+        webContents.executeJavaScript(script, false).then(
+          (value) => finish(value),
+          () => finish(undefined)
+        )
+      } catch {
+        finish(undefined)
+      }
+    })
+  }
+
+  private cancelAwayIdleTimer(): void {
+    if (this.awayIdleTimer) {
+      clearTimeout(this.awayIdleTimer)
+      this.awayIdleTimer = null
+    }
+  }
+
+  private getWindowAwayIdleDelayMs(): number {
+    const minutes = this.store.getSettings().isolation.windowAwayIdleMinutes
+    if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes <= 0) return 0
+    return Math.round(Math.max(0, Math.min(1440, minutes)) * 60_000)
+  }
+
+  /** Chromium's `backgroundThrottling` flag: true means the hidden view may idle/throttle. */
+  private shouldThrottleWarmView(accountId: string): boolean {
+    const account = this.store.getAccount(accountId)
+    if (!account) return this.windowAwayIdleActive
+    if (account.pinned) return false
+    return this.windowAwayIdleActive
+  }
+
+  private applyViewThrottlePolicy(accountId: string): void {
+    const managed = this.views.get(accountId)
+    if (!managed || managed.view.webContents.isDestroyed()) return
+    // Do not apply background throttling or CDP focus emulation before the first real page load:
+    // on a fresh WebContentsView (about:blank), throttling/focus CDP state before navigation can
+    // break the initial network request (ERR_CONNECTION_CLOSED). Apply the policy once a page
+    // has committed.
+    if (!managed.loadedEntryUrl) {
+      managed.view.webContents.setBackgroundThrottling?.(false)
+      managed.focusEmulationActive = undefined
+      return
+    }
+    const throttle = this.shouldThrottleWarmView(accountId)
+    managed.view.webContents.setBackgroundThrottling?.(throttle)
+    // Chromium's backgroundThrottling alone does not stop a blurred page from noticing focus
+    // loss (Muse flips presence to idle on blur). Keep focus emulated while the view should stay
+    // awake during the away grace period / pinned keep-alive, and release it when idle begins.
+    // The loaded page also needs a matching focus/blur event because toggling emulation alone
+    // does not notify page listeners.
+    const wantFocusEmulation = !throttle
+    if (managed.focusEmulationActive === wantFocusEmulation) return
+    managed.focusEmulationActive = wantFocusEmulation
+    const host = {
+      debugger: managed.view.webContents.debugger,
+      isDestroyed: () => managed.view.webContents.isDestroyed()
+    }
+    void setFocusEmulationViaCdp(host, wantFocusEmulation)
+      .then((ok) => {
+        if (!ok) {
+          if (managed.focusEmulationActive === wantFocusEmulation) {
+            managed.focusEmulationActive = undefined
+          }
+          return
+        }
+        if (managed.view.webContents.isDestroyed()) return
+        void dispatchWindowFocusEventViaCdp(host, wantFocusEmulation).catch(() => undefined)
+      })
+      .catch(() => {
+        if (managed.focusEmulationActive === wantFocusEmulation) {
+          managed.focusEmulationActive = undefined
+        }
+      })
+  }
+
+  private applyAllViewThrottlePolicies(): void {
+    for (const accountId of this.views.keys()) {
+      this.applyViewThrottlePolicy(accountId)
+    }
+  }
+
   private shouldKeepPinnedWarm(account: MuseAccount): boolean {
     if (!account.pinned) return false
     if (account.health !== 'active') return false
@@ -1810,7 +2950,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     if (!account || !this.shouldKeepPinnedWarm(account)) return
     const existing = this.views.get(accountId)
     if (existing && !existing.view.webContents.isDestroyed()) {
-      existing.view.webContents.setBackgroundThrottling?.(false)
+      this.applyViewThrottlePolicy(accountId)
       existing.lastActiveAt = Date.now()
       return
     }
@@ -1819,10 +2959,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     } catch {
       return
     }
-    const managed = this.views.get(accountId)
-    if (managed && !managed.view.webContents.isDestroyed()) {
-      managed.view.webContents.setBackgroundThrottling?.(false)
-    }
+    this.applyViewThrottlePolicy(accountId)
     this.syncAttachedViews()
     await this.evictWarmPoolIfNeeded()
   }
@@ -1862,13 +2999,25 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     }
 
     const desired = new Set<string>()
-    if (this.splitLayout.primaryAccountId && this.views.has(this.splitLayout.primaryAccountId)) {
+    const isRenderable = (accountId: string): boolean => {
+      const liveState = this.states.get(accountId)?.liveState
+      // The native view must stay attached while `connecting`: Chromium will not start/finish a
+      // navigation on a detached WebContentsView. Only a failed load is hidden so the renderer's
+      // error/retry placeholder is visible instead of Chromium's blank error page.
+      return liveState !== 'error'
+    }
+    if (
+      this.splitLayout.primaryAccountId &&
+      this.views.has(this.splitLayout.primaryAccountId) &&
+      isRenderable(this.splitLayout.primaryAccountId)
+    ) {
       desired.add(this.splitLayout.primaryAccountId)
     }
     if (
       this.splitLayout.enabled &&
       this.splitLayout.secondaryAccountId &&
-      this.views.has(this.splitLayout.secondaryAccountId)
+      this.views.has(this.splitLayout.secondaryAccountId) &&
+      isRenderable(this.splitLayout.secondaryAccountId)
     ) {
       desired.add(this.splitLayout.secondaryAccountId)
     }

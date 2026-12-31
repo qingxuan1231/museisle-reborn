@@ -57,6 +57,11 @@ describe('AppStore theme defaults & one-time light theme migration', () => {
     expect(second.isolation.maxAccountsPerProxy).toBe(3)
     expect(second.isolation.relayProxyEnabled).toBe(false)
     expect(second.isolation.relayProxyUrl).toBe('')
+    expect(second.isolation.windowAwayIdleMinutes).toBe(10)
+    const clamped = await store.updateSettings({
+      isolation: { windowAwayIdleMinutes: 99999 } as never
+    })
+    expect(clamped.isolation.windowAwayIdleMinutes).toBe(1440)
   })
 
   it('supports up to 3 accounts per static proxy and cascades quarantine to peer accounts', async () => {

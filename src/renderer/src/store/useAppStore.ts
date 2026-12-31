@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import type {
+  AccountDownloadProgress,
   IsolationAlertEvent,
   McpServerStatus,
   OrchestratorStreamEvent
@@ -56,6 +57,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     warmPoolSize: 4,
     staggerMinMs: 3000,
     staggerMaxMs: 12000,
+    windowAwayIdleMinutes: 10,
     enforceExitIpCheck: true,
     preLaunchProxyCheck: true,
     maxAccountsPerProxy: 3,
@@ -106,6 +108,9 @@ const DEFAULT_MCP_STATUS: McpServerStatus = {
 
 const ORCHESTRATOR_SESSION_ID = 'default'
 
+let currentThemeMode: ThemeMode = 'light'
+let systemThemeMediaBound = false
+
 export function resolveEffectiveTheme(mode: ThemeMode): 'dark' | 'light' {
   if (mode === 'light') return 'light'
   if (mode === 'dark') return 'dark'
@@ -115,9 +120,28 @@ export function resolveEffectiveTheme(mode: ThemeMode): 'dark' | 'light' {
   return 'light'
 }
 
+function ensureSystemThemeMediaListener(): void {
+  if (systemThemeMediaBound) return
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+  systemThemeMediaBound = true
+  const media = window.matchMedia('(prefers-color-scheme: dark)')
+  const onChange = (): void => {
+    if (currentThemeMode !== 'system' || typeof document === 'undefined') return
+    document.documentElement.dataset.theme = media.matches ? 'dark' : 'light'
+  }
+  media.addEventListener?.('change', onChange)
+}
+
 export function applyThemeToDocument(mode: ThemeMode): void {
+  currentThemeMode = mode
+  ensureSystemThemeMediaListener()
   if (typeof document === 'undefined') return
   const resolved = resolveEffectiveTheme(mode)
+  document.documentElement.dataset.theme = resolved
+}
+
+export function applyResolvedSystemTheme(resolved: 'dark' | 'light'): void {
+  if (currentThemeMode !== 'system' || typeof document === 'undefined') return
   document.documentElement.dataset.theme = resolved
 }
 
@@ -158,6 +182,7 @@ export interface AppStoreState {
   mcpStatus: McpServerStatus
   pendingApprovals: McpApprovalRequest[]
   isolationAlerts: IsolationAlertEvent[]
+  downloads: AccountDownloadProgress[]
 
   // Lifecycle & subscription
   bootstrap: () => Promise<void>
@@ -240,6 +265,8 @@ export interface AppStoreState {
   ) => Promise<void>
 }
 
+const downloadClearTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
 function upsertById<T extends { id: string }>(items: T[], item: T): T[] {
   const idx = items.findIndex((entry) => entry.id === item.id)
   if (idx === -1) return [...items, item]
@@ -282,6 +309,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   mcpStatus: DEFAULT_MCP_STATUS,
   pendingApprovals: [],
   isolationAlerts: [],
+  downloads: [],
 
   bootstrap: async () => {
     const api = getMuseIsleApi()
@@ -539,6 +567,51 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
                       : '站点适配层降级提示',
           detail: alert.message
         })
+      })
+    )
+
+    unsubs.push(
+      api.events.onSystemThemeChanged((resolved) => {
+        if (get().theme !== 'system') return
+        applyResolvedSystemTheme(resolved)
+      })
+    )
+
+    unsubs.push(
+      api.events.onAccountDownloadProgress((progress) => {
+        const pendingTimer = downloadClearTimers.get(progress.id)
+        if (pendingTimer) {
+          clearTimeout(pendingTimer)
+          downloadClearTimers.delete(progress.id)
+        }
+        set((state) => {
+          // A real transfer (CDP network or Electron download) replaces the provisional
+          // DOM-click placeholder for the same account without flashing a terminal state.
+          const isRealTransfer = !progress.id.startsWith('dom:')
+          const baseDownloads = isRealTransfer
+            ? state.downloads.filter(
+                (entry) => !(entry.accountId === progress.accountId && entry.id.startsWith('dom:'))
+              )
+            : state.downloads
+          const idx = baseDownloads.findIndex((entry) => entry.id === progress.id)
+          let next: AccountDownloadProgress[]
+          if (idx === -1) {
+            next = [...baseDownloads, progress].slice(-8)
+          } else {
+            next = baseDownloads.slice()
+            next[idx] = progress
+          }
+          return { downloads: next }
+        })
+        if (progress.state !== 'progressing') {
+          const timer = setTimeout(() => {
+            downloadClearTimers.delete(progress.id)
+            set((state) => ({
+              downloads: state.downloads.filter((entry) => entry.id !== progress.id)
+            }))
+          }, 8000)
+          downloadClearTimers.set(progress.id, timer)
+        }
       })
     )
 

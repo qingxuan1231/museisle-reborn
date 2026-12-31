@@ -127,6 +127,9 @@ export function SettingsView() {
   const [warmPoolSize, setWarmPoolSize] = useState(settings.isolation.warmPoolSize)
   const [staggerMinMs, setStaggerMinMs] = useState(settings.isolation.staggerMinMs)
   const [staggerMaxMs, setStaggerMaxMs] = useState(settings.isolation.staggerMaxMs)
+  const [windowAwayIdleMinutes, setWindowAwayIdleMinutes] = useState(
+    settings.isolation.windowAwayIdleMinutes
+  )
   const [enforceExitIpCheck, setEnforceExitIpCheck] = useState(
     settings.isolation.enforceExitIpCheck
   )
@@ -176,6 +179,7 @@ export function SettingsView() {
     setWarmPoolSize(settings.isolation.warmPoolSize)
     setStaggerMinMs(settings.isolation.staggerMinMs)
     setStaggerMaxMs(settings.isolation.staggerMaxMs)
+    setWindowAwayIdleMinutes(settings.isolation.windowAwayIdleMinutes)
     setEnforceExitIpCheck(settings.isolation.enforceExitIpCheck)
     setPreLaunchProxyCheck(settings.isolation.preLaunchProxyCheck)
     setMaxAccountsPerProxy(clampMaxAccountsPerProxy(settings.isolation.maxAccountsPerProxy))
@@ -294,10 +298,14 @@ export function SettingsView() {
   const buildIsolationDraft = () => {
     const safeMin = Math.max(500, Math.min(staggerMinMs, staggerMaxMs))
     const safeMax = Math.max(safeMin, staggerMaxMs)
+    const safeAwayIdleMinutes = Number.isFinite(windowAwayIdleMinutes)
+      ? Math.max(0, Math.min(1440, Math.round(windowAwayIdleMinutes)))
+      : 10
     return {
       warmPoolSize: Math.max(1, Math.min(8, Math.round(warmPoolSize))),
       staggerMinMs: safeMin,
       staggerMaxMs: safeMax,
+      windowAwayIdleMinutes: safeAwayIdleMinutes,
       enforceExitIpCheck,
       preLaunchProxyCheck,
       maxAccountsPerProxy: clampMaxAccountsPerProxy(maxAccountsPerProxy),
@@ -1245,7 +1253,7 @@ export function SettingsView() {
                 <h3 className="text-[13.5px] font-semibold text-ink">
                   热保活池容量与跨号防关联错峰调度
                 </h3>
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
                   <div>
                     <label className="mb-1 block text-[12px] font-medium text-ink">
                       热保活视图池容量 (1~8)
@@ -1285,7 +1293,24 @@ export function SettingsView() {
                       className="w-full rounded-xl border border-line-strong bg-main px-3 py-2 text-[12.5px] text-ink"
                     />
                   </div>
+                  <div>
+                    <label className="mb-1 block text-[12px] font-medium text-ink">
+                      离开窗口后闲置延迟 (分钟)
+                    </label>
+                    <input
+                      type="number"
+                      step={1}
+                      min={0}
+                      max={1440}
+                      value={windowAwayIdleMinutes}
+                      onChange={(e) => setWindowAwayIdleMinutes(Number(e.target.value))}
+                      className="w-full rounded-xl border border-line-strong bg-main px-3 py-2 text-[12.5px] text-ink"
+                    />
+                  </div>
                 </div>
+                <p className="text-[11.5px] leading-4 text-ink-muted">
+                  离开客户端窗口后，未置顶账号会继续保活所填分钟数再进入后台闲置（0 = 立即闲置）；回到窗口立即恢复，置顶常驻账号不受影响。
+                </p>
 
                 <div className="space-y-2 pt-1 text-[12.5px]">
                   <label className="flex cursor-pointer items-center gap-2 text-ink-secondary">
@@ -1730,7 +1755,7 @@ export function SettingsView() {
                     type="button"
                     onClick={() => setUpdateModalOpen(true)}
                     title="在应用内弹窗检查更新并下载安装最新安装包"
-                    className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-500 px-3.5 py-2 text-[12.5px] font-medium text-white shadow-soft transition-colors hover:bg-accent-600"
+                    className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-600 px-3.5 py-2 text-[12.5px] font-medium text-accent-fg shadow-soft transition-colors hover:bg-accent-700"
                   >
                     <Download className="size-4" />
                     下载最新安装包

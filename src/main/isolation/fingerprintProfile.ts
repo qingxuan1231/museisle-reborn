@@ -17,6 +17,24 @@ export interface CdpDebuggerLike {
   attach(protocolVersion?: string): void
   detach(): void
   sendCommand(method: string, commandParams?: Record<string, unknown>): Promise<unknown>
+  on?(
+    event: 'message',
+    listener: (
+      event: unknown,
+      method: string,
+      params: Record<string, unknown>,
+      sessionId?: string
+    ) => void
+  ): void
+  removeListener?(
+    event: 'message',
+    listener: (
+      event: unknown,
+      method: string,
+      params: Record<string, unknown>,
+      sessionId?: string
+    ) => void
+  ): void
 }
 
 export interface DebuggerHost {
@@ -277,6 +295,79 @@ export async function applyFingerprintViaCdp(
       applied: false,
       error: message
     }
+  }
+}
+
+/**
+ * Keep a view's page believing it is focused (or release that emulation) via CDP.
+ * Used by the window-away keep-alive grace period: blurred but still-warm Muse pages must not
+ * immediately flip to "idle" just because another window took focus.
+ */
+export async function setFocusEmulationViaCdp(
+  host: DebuggerHost,
+  enabled: boolean,
+  options?: { commandTimeoutMs?: number }
+): Promise<boolean> {
+  if (host.isDestroyed?.()) return false
+  const dbg = host.debugger
+  const timeoutMs = options?.commandTimeoutMs ?? 3_000
+  try {
+    if (!dbg.isAttached()) {
+      dbg.attach('1.3')
+    }
+    await sendCdpCommandWithTimeout(
+      dbg,
+      'Emulation.setFocusEmulationEnabled',
+      { enabled },
+      timeoutMs
+    )
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Dispatch a window focus/blur event inside the view via CDP.
+ * Toggling focus emulation alone does not fire blur/focus listeners in an already-loaded page;
+ * Muse's presence UI listens for those events, so the delayed-idle path sends the matching event
+ * when the grace period starts/ends and when the host window returns.
+ */
+export async function dispatchWindowFocusEventViaCdp(
+  host: DebuggerHost,
+  focused: boolean,
+  options?: { commandTimeoutMs?: number }
+): Promise<boolean> {
+  if (host.isDestroyed?.()) return false
+  const dbg = host.debugger
+  const timeoutMs = options?.commandTimeoutMs ?? 3_000
+  try {
+    if (!dbg.isAttached()) {
+      dbg.attach('1.3')
+    }
+    const event = focused ? 'focus' : 'blur'
+    // Wait one short tick after toggling Emulation.setFocusEmulationEnabled so the renderer has
+    // already updated document.hasFocus()/visibilityState before Muse's listeners read them.
+    await sendCdpCommandWithTimeout(
+      dbg,
+      'Runtime.evaluate',
+      {
+        expression: `new Promise((resolve) => {
+          setTimeout(() => {
+            window.dispatchEvent(new Event(${JSON.stringify(event)}));
+            document.dispatchEvent(new Event(${JSON.stringify(event)}));
+            document.dispatchEvent(new Event('visibilitychange'));
+            resolve(true);
+          }, 250);
+        })`,
+        awaitPromise: true,
+        returnByValue: true
+      },
+      timeoutMs
+    )
+    return true
+  } catch {
+    return false
   }
 }
 

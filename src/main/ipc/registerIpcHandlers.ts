@@ -596,6 +596,13 @@ export function registerIpcHandlers(deps: IpcHandlerDependencies): () => void {
     await runtime.reloadAccount(accountId)
   })
 
+  handle(
+    IPC_CHANNELS.views.cancelDownload,
+    async (_event, accountId: string, downloadId: string) => {
+      return await runtime.cancelDownload(accountId, downloadId)
+    }
+  )
+
   handle(IPC_CHANNELS.views.openDevTools, async (_event, accountId: string) => {
     await runtime.openDevTools(accountId)
   })

@@ -46,6 +46,14 @@ export interface SessionHeaderGuardTarget {
           ) => void)
         | null
     ): void
+    onBeforeRequest?(
+      listener:
+        | ((
+            details: { url: string; resourceType?: string },
+            callback: (response: { redirectURL?: string }) => void
+          ) => void)
+        | null
+    ): void
   }
   setUserAgent?(userAgent: string, acceptLanguages?: string): void
 }
@@ -61,6 +69,32 @@ export interface PopupGuardWebContentsLike extends DebuggerHost {
   ): void
   on(event: string, listener: (...args: unknown[]) => void): void
   setUserAgent?(userAgent: string): void
+  loadURL?(url: string): Promise<void> | void
+}
+
+/**
+ * Meta's OAuth handoff links are wrapped as `https://l.meta.ai/?u=<encoded target>&h=...`.
+ * The wrapper page is an HTML refresh page behind Meta's edge; unwrap it so OAuth popups go
+ * straight to the actual identity provider without loading an extra shim page.
+ */
+export function unwrapMetaLinkRedirectUrl(rawUrl: string): string | null {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null
+  if (parsed.hostname.toLowerCase() !== 'l.meta.ai') return null
+  const encodedTarget = parsed.searchParams.get('u')
+  if (!encodedTarget) return null
+  try {
+    const target = new URL(encodedTarget.trim())
+    if (target.protocol !== 'https:' && target.protocol !== 'http:') return null
+    return target.toString()
+  } catch {
+    return null
+  }
 }
 
 export interface OAuthPopupGuardOptions {
@@ -68,6 +102,11 @@ export interface OAuthPopupGuardOptions {
   fingerprint: FingerprintProfile
   /** Injectable external opener (defaults to Electron `shell.openExternal`). */
   openExternal?: (url: string) => void | Promise<void>
+  /**
+   * Route file-download links opened via `window.open` / `target=_blank` into the account
+   * session's own download pipeline (so the app can show size/progress and keep the proxy).
+   */
+  downloadUrl?: (url: string) => void
 }
 
 export function normalizeChromeUserAgent(userAgent: string): string {
@@ -206,6 +245,85 @@ export function installSessionHeaderGuard(
 
     callback({ requestHeaders: headers })
   })
+
+  // Unwrap Meta's `l.meta.ai/?u=...` OAuth handoff shim before it hits the network,
+  // so GitHub / Google auth pages open directly in the confined popup.
+  ses.webRequest.onBeforeRequest?.((details, callback) => {
+    const target =
+      !details.resourceType || details.resourceType === 'mainFrame'
+        ? unwrapMetaLinkRedirectUrl(details.url)
+        : null
+    if (target) {
+      callback({ redirectURL: target })
+      return
+    }
+    callback({})
+  })
+}
+
+const DOWNLOAD_FILE_EXTENSIONS = new Set([
+  'zip',
+  'rar',
+  '7z',
+  'tar',
+  'gz',
+  'tgz',
+  'bz2',
+  'xz',
+  'pdf',
+  'csv',
+  'xlsx',
+  'xls',
+  'docx',
+  'doc',
+  'pptx',
+  'ppt',
+  'txt',
+  'md',
+  'json',
+  'xml',
+  'yaml',
+  'yml',
+  'log',
+  'mp3',
+  'wav',
+  'flac',
+  'm4a',
+  'ogg',
+  'mp4',
+  'mov',
+  'mkv',
+  'webm',
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'gif',
+  'psd',
+  'exe',
+  'msi'
+])
+
+/** Heuristic: link that should become an in-app download instead of a new window/external browser. */
+export function looksLikeFileDownloadUrl(rawUrl: string): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false
+  let pathname = parsed.pathname
+  try {
+    pathname = decodeURIComponent(pathname)
+  } catch {
+    // keep raw path
+  }
+  const extMatch = /\.([a-z0-9]{1,8})$/i.exec(pathname)
+  if (extMatch && DOWNLOAD_FILE_EXTENSIONS.has(extMatch[1]!.toLowerCase())) return true
+  return /(?:^|[?&])(download|disposition|filename|response-content-disposition)=/i.test(
+    parsed.search
+  )
 }
 
 /**
@@ -216,7 +334,20 @@ export function evaluatePopupOpenRequest(
   url: string,
   options: OAuthPopupGuardOptions
 ): WindowOpenHandlerResult {
-  if (isConfinedAuthOrMuseUrl(url)) {
+  const policyUrl = unwrapMetaLinkRedirectUrl(url) ?? url
+
+  // File-download links opened as popups must stay inside the account's session and proxy,
+  // and be handled by Electron's download pipeline so progress/size can be displayed.
+  if (options.downloadUrl && looksLikeFileDownloadUrl(policyUrl)) {
+    try {
+      options.downloadUrl(policyUrl)
+      return { action: 'deny' }
+    } catch {
+      // fall through to normal policy
+    }
+  }
+
+  if (isConfinedAuthOrMuseUrl(policyUrl)) {
     return {
       action: 'allow',
       overrideBrowserWindowOptions: {
@@ -235,10 +366,10 @@ export function evaluatePopupOpenRequest(
     }
   }
 
-  if (isSafeExternalHttpUrl(url)) {
+  if (isSafeExternalHttpUrl(policyUrl)) {
     const opener = options.openExternal ?? ((targetUrl: string) => shell.openExternal(targetUrl))
     try {
-      const maybePromise = opener(url)
+      const maybePromise = opener(policyUrl)
       if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
         ;(maybePromise as Promise<void>).catch(() => undefined)
       }
@@ -270,5 +401,43 @@ export function attachOAuthPopupGuard(
     childContents.setUserAgent?.(ua)
     attachOAuthPopupGuard(childContents, options)
     void applyFingerprintViaCdp(childContents, options.fingerprint)
+
+    // OAuth popups can hit transient proxy/network failures; retry the main-frame navigation
+    // a couple of times instead of leaving the user with a permanently blank window.
+    let popupRetryCount = 0
+    childContents.on('did-fail-load', (...args: unknown[]) => {
+      const errorCode = typeof args[1] === 'number' ? args[1] : 0
+      const failedUrl = typeof args[3] === 'string' ? args[3] : ''
+      const isMainFrame = args[4]
+      if (isMainFrame === false) return
+      if (!isRetryablePopupLoadError(errorCode) || !failedUrl || popupRetryCount >= 2) return
+      popupRetryCount += 1
+      setTimeout(() => {
+        try {
+          if (childContents.isDestroyed?.()) return
+          void Promise.resolve(childContents.loadURL?.(failedUrl)).catch(() => undefined)
+        } catch {
+          // Ignore retry errors on destroyed popups.
+        }
+      }, 700 * popupRetryCount)
+    })
   })
+}
+
+const RETRYABLE_POPUP_LOAD_ERRORS = new Set([
+  -7, // ERR_TIMED_OUT
+  -100, // ERR_CONNECTION_CLOSED
+  -101, // ERR_CONNECTION_RESET
+  -102, // ERR_CONNECTION_REFUSED
+  -104, // ERR_CONNECTION_FAILED
+  -105, // ERR_NAME_NOT_RESOLVED
+  -106, // ERR_INTERNET_DISCONNECTED
+  -118, // ERR_CONNECTION_TIMED_OUT
+  -324, // ERR_EMPTY_RESPONSE
+  -337, // ERR_HTTP2_PROTOCOL_ERROR
+  -379 // ERR_HTTP2_PROTOCOL_ERROR (newer Chromium alias)
+])
+
+function isRetryablePopupLoadError(errorCode: number): boolean {
+  return RETRYABLE_POPUP_LOAD_ERRORS.has(errorCode)
 }

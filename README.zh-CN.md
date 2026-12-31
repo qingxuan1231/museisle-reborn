@@ -172,7 +172,7 @@ npm.cmd run package:win
 ## 架构概览与目录结构
 
 ```text
-museisle/
+museisle-reborn/
 ├── src/
 │   ├── shared/                    # 跨进程共享类型契约、IPC 通道定义、1:1 代理池算法
 │   │   ├── types.ts               # 核心领域模型（账号、代理、群聊、记忆、MCP 等）

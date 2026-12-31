@@ -4,7 +4,7 @@ import * as net from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { IsolationAlertEvent } from '@shared/ipc'
+import type { AccountDownloadProgress, IsolationAlertEvent } from '@shared/ipc'
 import { BLOCKING_PROXY_RULE } from '@shared/proxyUrl'
 import {
   applyFingerprintViaCdp,
@@ -13,8 +13,11 @@ import {
 } from '../../src/main/isolation/fingerprintProfile'
 import { LocalProxyBridgeManager } from '../../src/main/isolation/localProxyBridge'
 import {
+  attachOAuthPopupGuard,
   evaluatePopupOpenRequest,
-  installSessionHeaderGuard
+  installSessionHeaderGuard,
+  looksLikeFileDownloadUrl,
+  unwrapMetaLinkRedirectUrl
 } from '../../src/main/isolation/oauthGuard'
 import {
   clearDirectExitIpCache,
@@ -30,6 +33,7 @@ import {
 } from '../../src/main/isolation/systemProxy'
 import type {
   BrowserWindowLike,
+  DownloadItemLike,
   SessionLike,
   WebContentsLike,
   WebContentsViewLike
@@ -55,6 +59,11 @@ interface MockSession extends SessionLike {
     details: { url: string; requestHeaders: Record<string, string> },
     callback: (response: { requestHeaders?: Record<string, string> }) => void
   ) => void
+  requestHandler?: (
+    details: { url: string; resourceType?: string },
+    callback: (response: { redirectURL?: string }) => void
+  ) => void
+  downloadHandler?: (event: unknown, item: DownloadItemLike, webContents: unknown) => void
 }
 
 function createMockSession(): MockSession {
@@ -66,6 +75,9 @@ function createMockSession(): MockSession {
     webRequest: {
       onBeforeSendHeaders(listener) {
         ses.headerHandler = listener ?? undefined
+      },
+      onBeforeRequest(listener) {
+        ses.requestHandler = listener ?? undefined
       }
     },
     async setProxy(config) {
@@ -79,6 +91,11 @@ function createMockSession(): MockSession {
     },
     async clearCache() {
       ses.clearedCache = true
+    },
+    on(event, listener) {
+      if (event === 'will-download') {
+        ses.downloadHandler = listener
+      }
     }
   }
   return ses
@@ -86,10 +103,14 @@ function createMockSession(): MockSession {
 
 interface MockCdpDebugger extends CdpDebuggerLike {
   commands: Array<{ method: string; params?: Record<string, unknown> }>
+  emitCdpMessage(method: string, params: Record<string, unknown>): void
 }
 
 function createMockDebugger(): MockCdpDebugger {
   let attached = false
+  const messageListeners: Array<
+    (event: unknown, method: string, params: Record<string, unknown>, sessionId?: string) => void
+  > = []
   const dbg: MockCdpDebugger = {
     commands: [],
     isAttached: () => attached,
@@ -105,6 +126,19 @@ function createMockDebugger(): MockCdpDebugger {
         return { identifier: 'fp-script-1' }
       }
       return {}
+    },
+    on(event, listener) {
+      if (event === 'message') messageListeners.push(listener)
+    },
+    removeListener(event, listener) {
+      if (event !== 'message') return
+      const idx = messageListeners.indexOf(listener)
+      if (idx !== -1) messageListeners.splice(idx, 1)
+    },
+    emitCdpMessage(method, params) {
+      for (const listener of [...messageListeners]) {
+        listener(null, method, params)
+      }
     }
   }
   return dbg
@@ -457,6 +491,26 @@ describe('fingerprintProfile & oauthGuard', () => {
     expect(externalRes.action).toBe('deny')
     expect(openedExternal).toEqual(['https://docs.example.com/guide'])
 
+    // File-download popups stay inside the account session instead of opening externally.
+    const routedDownloads: string[] = []
+    const zipUrl = 'https://files.muse.ai/export/cold-03-suyuan-momo.zip?sig=abc'
+    const zipRes = evaluatePopupOpenRequest(zipUrl, {
+      partition,
+      fingerprint: acc.fingerprint,
+      openExternal: (u) => {
+        openedExternal.push(u)
+      },
+      downloadUrl: (u) => routedDownloads.push(u)
+    })
+    expect(zipRes.action).toBe('deny')
+    expect(routedDownloads).toEqual([zipUrl])
+    expect(openedExternal).not.toContain(zipUrl)
+    expect(looksLikeFileDownloadUrl('https://docs.example.com/guide')).toBe(false)
+    expect(looksLikeFileDownloadUrl('https://files.example.com/archive.zip')).toBe(true)
+    expect(
+      looksLikeFileDownloadUrl('https://files.example.com/export?filename=cold-03.zip')
+    ).toBe(true)
+
     // Unified header guard strips Electron UA leaks and injects consistent Client Hints.
     const ses = createMockSession()
     installSessionHeaderGuard(ses, acc.fingerprint)
@@ -474,9 +528,352 @@ describe('fingerprintProfile & oauthGuard', () => {
     expect(rewritten?.['Sec-CH-UA']).toContain('Google Chrome')
     expect(rewritten?.['Sec-CH-UA-Full-Version-List']).toBeDefined()
   })
+
+  it('unwraps l.meta.ai OAuth handoff links and retries transient popup load failures', async () => {
+    const store = makeStore()
+    const acc = await store.createAccount({ name: 'Meta Handoff Test', visibility: 'team' })
+    const partition = getAccountPartition(acc.id)
+    const githubAuth =
+      'https://github.com/login/oauth/authorize?response_type=code&client_id=abc&redirect_uri=https%3A%2F%2Fagent.meta.ai%2Fapi%2Fhatch%2Foauth%2Fcallback'
+    const wrappedUrl = `https://l.meta.ai/?u=${encodeURIComponent(githubAuth)}&h=sig`
+
+    expect(unwrapMetaLinkRedirectUrl(wrappedUrl)).toBe(githubAuth)
+    expect(unwrapMetaLinkRedirectUrl('https://muse.ai/thread/1')).toBeNull()
+
+    const openedExternal: string[] = []
+    const wrappedPopup = evaluatePopupOpenRequest(wrappedUrl, {
+      partition,
+      fingerprint: acc.fingerprint,
+      openExternal: (u) => {
+        openedExternal.push(u)
+      }
+    })
+    expect(wrappedPopup.action).toBe('allow')
+    expect(wrappedPopup.overrideBrowserWindowOptions?.webPreferences).toMatchObject({ partition })
+    expect(openedExternal).toEqual([])
+
+    const wrappedExternal = `https://l.meta.ai/?u=${encodeURIComponent('https://example.com/outside')}`
+    const externalPopup = evaluatePopupOpenRequest(wrappedExternal, {
+      partition,
+      fingerprint: acc.fingerprint,
+      openExternal: (u) => {
+        openedExternal.push(u)
+      }
+    })
+    expect(externalPopup.action).toBe('deny')
+    expect(openedExternal).toEqual(['https://example.com/outside'])
+
+    const ses = createMockSession()
+    installSessionHeaderGuard(ses, acc.fingerprint)
+    let redirected: string | undefined
+    ses.requestHandler?.({ url: wrappedUrl, resourceType: 'mainFrame' }, (resp) => {
+      redirected = resp.redirectURL
+    })
+    expect(redirected).toBe(githubAuth)
+    let untouched: { redirectURL?: string } | undefined
+    ses.requestHandler?.({ url: wrappedUrl, resourceType: 'subFrame' }, (resp) => {
+      untouched = resp
+    })
+    expect(untouched?.redirectURL).toBeUndefined()
+
+    // Popup child retries transient main-frame failures at most twice, ignoring ERR_ABORTED.
+    const parentListeners = new Map<string, Array<(...args: unknown[]) => void>>()
+    const childListeners = new Map<string, Array<(...args: unknown[]) => void>>()
+    const childLoaded: string[] = []
+    let destroyed = false
+    const parent = {
+      debugger: createMockDebugger(),
+      setWindowOpenHandler: () => undefined,
+      setUserAgent: () => undefined,
+      on: (event: string, listener: (...args: unknown[]) => void) => {
+        const list = parentListeners.get(event) ?? []
+        list.push(listener)
+        parentListeners.set(event, list)
+      }
+    }
+    const child = {
+      debugger: createMockDebugger(),
+      isDestroyed: () => destroyed,
+      setWindowOpenHandler: () => undefined,
+      setUserAgent: () => undefined,
+      loadURL: (url: string) => {
+        childLoaded.push(url)
+      },
+      on: (event: string, listener: (...args: unknown[]) => void) => {
+        const list = childListeners.get(event) ?? []
+        list.push(listener)
+        childListeners.set(event, list)
+      }
+    }
+    const emitChild = (event: string, ...args: unknown[]): void => {
+      for (const fn of childListeners.get(event) ?? []) fn({}, ...args)
+    }
+
+    vi.useFakeTimers()
+    try {
+      attachOAuthPopupGuard(parent, { partition, fingerprint: acc.fingerprint })
+      for (const fn of parentListeners.get('did-create-window') ?? []) fn({ webContents: child })
+      emitChild('did-fail-load', -3, 'ERR_ABORTED', githubAuth, true)
+      await vi.advanceTimersByTimeAsync(800)
+      expect(childLoaded).toEqual([])
+
+      emitChild('did-fail-load', -7, 'ERR_TIMED_OUT', githubAuth, true)
+      await vi.advanceTimersByTimeAsync(800)
+      expect(childLoaded).toEqual([githubAuth])
+
+      emitChild('did-fail-load', -118, 'ERR_CONNECTION_TIMED_OUT', githubAuth, true)
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(childLoaded).toEqual([githubAuth, githubAuth])
+
+      emitChild('did-fail-load', -7, 'ERR_TIMED_OUT', githubAuth, true)
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(childLoaded).toEqual([githubAuth, githubAuth])
+
+      destroyed = true
+      emitChild('did-fail-load', -7, 'ERR_TIMED_OUT', githubAuth, true)
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(childLoaded).toEqual([githubAuth, githubAuth])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone zero-preload & warm pool', () => {
+  it('forwards live progress for files downloaded from inside an account view', async () => {
+    const store = makeStore()
+    const harness = createMockHarness()
+    const bridgeManager = new LocalProxyBridgeManager()
+    vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45558')
+    vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
+    const acc = await store.createAccount({ name: 'Download Muse', strictProxyOnly: false })
+    const progress: AccountDownloadProgress[] = []
+
+    const runtime = new ElectronIsolatedRuntime({
+      store,
+      teamPreloadPath: '/mock/museTeamPreload.js',
+      bridgeManager,
+      electronDeps: harness.deps,
+      resolveProxyUrl: async () => undefined,
+      onDownloadProgress: (item) => progress.push(item)
+    })
+    runtime.attachWindow(harness.window)
+    await runtime.activateAccount(acc.id, { x: 0, y: 0, width: 800, height: 600 })
+
+    const ses = harness.sessions.get(getAccountPartition(acc.id))!
+    expect(ses.downloadHandler).toBeDefined()
+
+    const itemListeners = new Map<string, Array<(...args: unknown[]) => void>>()
+    const itemEmit = (event: string, ...args: unknown[]): void => {
+      for (const fn of itemListeners.get(event) ?? []) fn(...args)
+    }
+    let received = 0
+    let total = 1000
+    let savePath = ''
+    const item: DownloadItemLike = {
+      getFilename: () => 'cold-06-supplement.zip',
+      getTotalBytes: () => total,
+      getReceivedBytes: () => received,
+      getState: () => 'progressing',
+      getSavePath: () => savePath,
+      on: (event, listener) => {
+        const list = itemListeners.get(event) ?? []
+        list.push(listener)
+        itemListeners.set(event, list)
+      },
+      once: (event, listener) => {
+        const list = itemListeners.get(event) ?? []
+        list.push(listener)
+        itemListeners.set(event, list)
+      }
+    }
+
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_000)
+    try {
+      ses.downloadHandler!(null, item, null)
+      expect(progress[0]).toMatchObject({
+        accountId: acc.id,
+        fileName: 'cold-06-supplement.zip',
+        receivedBytes: 0,
+        totalBytes: 1000,
+        percent: 0,
+        state: 'progressing'
+      })
+
+      nowSpy.mockReturnValue(1_600)
+      received = 500
+      itemEmit('updated', null, 'progressing')
+      expect(progress.at(-1)).toMatchObject({ receivedBytes: 500, percent: 50, state: 'progressing' })
+      expect(progress.at(-1)!.bytesPerSecond).toBeGreaterThan(0)
+
+      nowSpy.mockReturnValue(2_400)
+      received = 1000
+      savePath = 'C:\\Users\\demo\\Downloads\\cold-06-supplement.zip'
+      itemEmit('done', null, 'completed')
+      expect(progress.at(-1)).toMatchObject({
+        receivedBytes: 1000,
+        totalBytes: 1000,
+        percent: 100,
+        state: 'completed',
+        savePath: 'C:\\Users\\demo\\Downloads\\cold-06-supplement.zip'
+      })
+      expect(progress.at(-1)!.bytesPerSecond).toBeUndefined()
+    } finally {
+      nowSpy.mockRestore()
+    }
+
+    await runtime.dispose()
+  })
+
+  it('shows live progress for page-driven fetch downloads via CDP network events', async () => {
+    const store = makeStore()
+    const harness = createMockHarness()
+    const bridgeManager = new LocalProxyBridgeManager()
+    vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45559')
+    vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
+    const acc = await store.createAccount({ name: 'XHR Download Muse', strictProxyOnly: false })
+    const progress: AccountDownloadProgress[] = []
+
+    const runtime = new ElectronIsolatedRuntime({
+      store,
+      teamPreloadPath: '/mock/museTeamPreload.js',
+      bridgeManager,
+      electronDeps: harness.deps,
+      resolveProxyUrl: async () => undefined,
+      onDownloadProgress: (item) => progress.push(item)
+    })
+    runtime.attachWindow(harness.window)
+    await runtime.activateAccount(acc.id, { x: 0, y: 0, width: 800, height: 600 })
+    const record = harness.createdViews[0]!
+
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(5_000)
+    try {
+      record.cdp.emitCdpMessage('Network.responseReceived', {
+        requestId: 'req-1',
+        type: 'Fetch',
+        response: {
+          url: 'https://files.muse.ai/export/cold-03-suyuan-momo.zip?sig=abc',
+          status: 200,
+          mimeType: 'application/zip',
+          headers: { 'Content-Length': '1000000' }
+        }
+      })
+      expect(progress[0]).toMatchObject({
+        accountId: acc.id,
+        fileName: 'cold-03-suyuan-momo.zip',
+        receivedBytes: 0,
+        totalBytes: 1_000_000,
+        percent: 0,
+        state: 'progressing'
+      })
+
+      nowSpy.mockReturnValue(5_600)
+      record.cdp.emitCdpMessage('Network.dataReceived', {
+        requestId: 'req-1',
+        dataLength: 400_000,
+        encodedDataLength: 400_000
+      })
+      expect(progress.at(-1)).toMatchObject({
+        receivedBytes: 400_000,
+        totalBytes: 1_000_000,
+        percent: 40,
+        state: 'progressing'
+      })
+      expect(progress.at(-1)!.bytesPerSecond).toBeGreaterThan(0)
+
+      nowSpy.mockReturnValue(6_400)
+      record.cdp.emitCdpMessage('Network.loadingFinished', {
+        requestId: 'req-1',
+        encodedDataLength: 1_000_000
+      })
+      expect(progress.at(-1)).toMatchObject({
+        receivedBytes: 1_000_000,
+        totalBytes: 1_000_000,
+        percent: 100,
+        state: 'completed'
+      })
+    } finally {
+      nowSpy.mockRestore()
+    }
+
+    await runtime.dispose()
+  })
+
+  it('shows an immediate placeholder row when the Muse page download button enters 下载中 state', async () => {
+    const store = makeStore()
+    const harness = createMockHarness()
+    const bridgeManager = new LocalProxyBridgeManager()
+    vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45559')
+    vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
+    const acc = await store.createAccount({ name: 'DOM Download Muse', strictProxyOnly: false })
+    const progress: AccountDownloadProgress[] = []
+
+    const runtime = new ElectronIsolatedRuntime({
+      store,
+      teamPreloadPath: '/mock/museTeamPreload.js',
+      bridgeManager,
+      electronDeps: harness.deps,
+      resolveProxyUrl: async () => undefined,
+      onDownloadProgress: (item) => progress.push(item)
+    })
+    runtime.attachWindow(harness.window)
+    await runtime.activateAccount(acc.id, { x: 0, y: 0, width: 800, height: 600 })
+    const record = harness.createdViews[0]!
+
+    let domState: { active: boolean; fileName: string } = {
+      active: true,
+      fileName: 'cold-01-core-records.zip'
+    }
+    record.view.webContents.executeJavaScript = (async () => domState) as never
+
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(10_000)
+    try {
+      await runtime.scanPageDownloadsNow()
+      expect(progress).toHaveLength(1)
+      expect(progress[0]).toMatchObject({
+        accountId: acc.id,
+        fileName: 'cold-01-core-records.zip',
+        receivedBytes: 0,
+        totalBytes: 0,
+        state: 'progressing'
+      })
+      expect(progress[0]!.id.startsWith('dom:')).toBe(true)
+
+      // If the page ends on its own without a real transfer, the placeholder completes after linger.
+      domState = { active: false, fileName: '' }
+      nowSpy.mockReturnValue(12_500)
+      await runtime.scanPageDownloadsNow()
+      expect(progress.at(-1)).toMatchObject({ state: 'completed' })
+      expect(progress.at(-1)!.id.startsWith('dom:')).toBe(true)
+
+      // A new click raises a new placeholder immediately, then the real transfer replaces it.
+      domState = { active: true, fileName: 'cold-02-other.zip' }
+      nowSpy.mockReturnValue(13_000)
+      await runtime.scanPageDownloadsNow()
+      expect(progress.at(-1)).toMatchObject({
+        fileName: 'cold-02-other.zip',
+        state: 'progressing'
+      })
+      expect(progress.at(-1)!.id.startsWith('dom:')).toBe(true)
+
+      record.cdp.emitCdpMessage('Network.responseReceived', {
+        requestId: 'req-dom-1',
+        type: 'Fetch',
+        response: {
+          url: 'https://files.muse.ai/export/cold-01-core-records.zip',
+          status: 200,
+          mimeType: 'application/zip',
+          headers: { 'Content-Length': '2500000' }
+        }
+      })
+      expect(progress.at(-1)!.id.startsWith('net:')).toBe(true)
+    } finally {
+      nowSpy.mockRestore()
+    }
+
+    await runtime.dispose()
+  })
+
   it('enforces Fail-Closed (BLOCKING_PROXY_RULE) and never loads muse.ai when proxy is missing', async () => {
     const store = makeStore()
     const harness = createMockHarness()
@@ -709,6 +1106,162 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     await runtime.handleAccountPinnedChanged(otherAcc.id, true)
     expect(runtime.getAccountRuntimeSnapshot(otherAcc.id).isWarm).toBe(true)
     expect(harness.createdViews[1]!.backgroundThrottling.at(-1)).toBe(false)
+
+    await runtime.dispose()
+  })
+
+  it('delays window-away idle for unpinned views by the configured minutes while pinned views stay awake', async () => {
+    const store = makeStore()
+    await store.updateSettings({ isolation: { windowAwayIdleMinutes: 0 } as never })
+    const harness = createMockHarness()
+    const bridgeManager = new LocalProxyBridgeManager()
+    vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45559')
+    vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
+
+    const unpinned = await store.createAccount({
+      name: 'Unpinned',
+      strictProxyOnly: false
+    })
+    await store.createAccount({
+      name: 'Pinned',
+      pinned: true,
+      strictProxyOnly: false
+    })
+
+    const runtime = new ElectronIsolatedRuntime({
+      store,
+      bridgeManager,
+      electronDeps: harness.deps,
+      resolveProxyUrl: async () => undefined
+    })
+    runtime.attachWindow(harness.window)
+    await runtime.activateAccount(unpinned.id, { x: 0, y: 0, width: 800, height: 600 })
+    await runtime.prewarmPinnedAccounts()
+    const unpinnedView = harness.createdViews[0]!
+    const pinnedView = harness.createdViews[1]!
+    const lastFocusEmulation = (view: CreatedViewRecord): unknown =>
+      view.cdp.commands
+        .filter((c) => c.method === 'Emulation.setFocusEmulationEnabled')
+        .at(-1)?.params?.enabled
+    const focusEvents = (view: CreatedViewRecord): string[] =>
+      view.cdp.commands
+        .filter((c) => c.method === 'Runtime.evaluate')
+        .map((c) => String(c.params?.expression ?? ''))
+        .map((expr) => (/dispatchEvent\(new Event\("focus"\)\)/.test(expr) ? 'focus' : /dispatchEvent\(new Event\("blur"\)\)/.test(expr) ? 'blur' : ''))
+        .filter(Boolean)
+    const flushCdp = async (): Promise<void> => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve()
+    }
+    expect(unpinnedView.backgroundThrottling.at(-1)).toBe(false)
+    expect(pinnedView.backgroundThrottling.at(-1)).toBe(false)
+    expect(lastFocusEmulation(unpinnedView)).toBe(true)
+    expect(lastFocusEmulation(pinnedView)).toBe(true)
+    await flushCdp()
+
+    // Delay = 0: leaving the window idles unpinned views immediately; pinned stays awake.
+    runtime.handleHostWindowFocusChanged(false)
+    await flushCdp()
+    expect(unpinnedView.backgroundThrottling.at(-1)).toBe(true)
+    expect(pinnedView.backgroundThrottling.at(-1)).toBe(false)
+    expect(lastFocusEmulation(unpinnedView)).toBe(false)
+    expect(lastFocusEmulation(pinnedView)).toBe(true)
+    expect(focusEvents(unpinnedView).at(-1)).toBe('blur')
+
+    // Returning restores unpinned views immediately.
+    runtime.handleHostWindowFocusChanged(true)
+    await flushCdp()
+    expect(unpinnedView.backgroundThrottling.at(-1)).toBe(false)
+    expect(lastFocusEmulation(unpinnedView)).toBe(true)
+    expect(focusEvents(unpinnedView).at(-1)).toBe('focus')
+
+    // User-configured delay: stay awake through the grace period, then enter idle.
+    await store.updateSettings({ isolation: { windowAwayIdleMinutes: 1 } as never })
+    vi.useFakeTimers()
+    try {
+      runtime.handleHostWindowFocusChanged(false)
+      expect(unpinnedView.backgroundThrottling.at(-1)).toBe(false)
+      expect(lastFocusEmulation(unpinnedView)).toBe(true)
+      vi.advanceTimersByTime(59_000)
+      expect(unpinnedView.backgroundThrottling.at(-1)).toBe(false)
+      expect(lastFocusEmulation(unpinnedView)).toBe(true)
+      vi.advanceTimersByTime(1_000)
+      await flushCdp()
+      expect(unpinnedView.backgroundThrottling.at(-1)).toBe(true)
+      expect(lastFocusEmulation(unpinnedView)).toBe(false)
+      expect(focusEvents(unpinnedView).at(-1)).toBe('blur')
+      expect(pinnedView.backgroundThrottling.at(-1)).toBe(false)
+      expect(lastFocusEmulation(pinnedView)).toBe(true)
+
+      // Focusing before the delay elapses cancels the pending idle timer.
+      runtime.handleHostWindowFocusChanged(true)
+      await flushCdp()
+      expect(focusEvents(unpinnedView).at(-1)).toBe('focus')
+      runtime.handleHostWindowFocusChanged(false)
+      vi.advanceTimersByTime(30_000)
+      runtime.handleHostWindowFocusChanged(true)
+      await flushCdp()
+      expect(unpinnedView.backgroundThrottling.at(-1)).toBe(false)
+      expect(lastFocusEmulation(unpinnedView)).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+
+    await runtime.dispose()
+  })
+
+  it('auto-reloads an idle view stuck on the Muse error boundary once healthy, but never interrupts streaming', async () => {
+    const store = makeStore()
+    const harness = createMockHarness()
+    const bridgeManager = new LocalProxyBridgeManager()
+    vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45560')
+    vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
+
+    const acc = await store.createAccount({ name: 'Error Boundary', strictProxyOnly: false })
+    const runtime = new ElectronIsolatedRuntime({
+      store,
+      bridgeManager,
+      electronDeps: harness.deps,
+      resolveProxyUrl: async () => undefined,
+      verifyEgress: async () => ({
+        ok: true,
+        probe: {
+          ok: true,
+          exitIp: '203.0.113.90',
+          country: 'JP',
+          latencyMs: 12,
+          checkedAt: Date.now()
+        },
+        collision: { ok: true, exitIp: '203.0.113.90' }
+      })
+    })
+    runtime.attachWindow(harness.window)
+    await runtime.activateAccount(acc.id, { x: 0, y: 0, width: 800, height: 600 })
+
+    const record = harness.createdViews[0]!
+    let errorVisible = true
+    record.view.webContents.executeJavaScript = (async <T = unknown>() =>
+      errorVisible as unknown as T) as typeof record.view.webContents.executeJavaScript
+    const loadsBefore = record.loadedUrls.length
+
+    // One detection only arms the watcher; the second consecutive hit reloads the stuck view.
+    await runtime.scanPageErrorsNow()
+    expect(record.loadedUrls.length).toBe(loadsBefore)
+    await runtime.scanPageErrorsNow()
+    await vi.waitFor(() => {
+      expect(record.loadedUrls.length).toBe(loadsBefore + 1)
+    })
+
+    // Streaming accounts must never be reloaded by the error-boundary watcher.
+    runtime.updateLiveState(acc.id, { liveState: 'streaming' })
+    const loadsWhileStreaming = record.loadedUrls.length
+    await runtime.scanPageErrorsNow()
+    await runtime.scanPageErrorsNow()
+    expect(record.loadedUrls.length).toBe(loadsWhileStreaming)
+
+    // Once the error disappears, recovery attempt state is cleared.
+    runtime.updateLiveState(acc.id, { liveState: 'idle' })
+    errorVisible = false
+    await runtime.scanPageErrorsNow()
 
     await runtime.dispose()
   })

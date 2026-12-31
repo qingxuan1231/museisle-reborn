@@ -18,6 +18,8 @@ import {
   RotateCcw,
   Search,
   Settings,
+  PanelLeftClose,
+  PanelLeftOpen,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -44,6 +46,7 @@ interface AccountCardProps {
   runtime?: AccountRuntimeSnapshot
   selected: boolean
   isSecondary: boolean
+  compact?: boolean
   onSelect: (accountId: string) => void
 }
 
@@ -53,6 +56,7 @@ function AccountCard({
   runtime,
   selected,
   isSecondary,
+  compact = false,
   onSelect
 }: AccountCardProps) {
   const updateAccount = useAppStore((s) => s.updateAccount)
@@ -173,6 +177,7 @@ function AccountCard({
   const liveMeta = getLiveStateMeta(runtime?.liveState, account.health)
   const proxyBadge = formatProxyBadge(account, proxySlot, runtime)
   const isStandalone = account.visibility === 'standalone'
+  const compactRegion = proxyBadge.countryCode?.toUpperCase() || '—'
 
   const commitNote = async () => {
     const trimmed = draftNote.trim()
@@ -263,7 +268,7 @@ function AccountCard({
 
   return (
     <div
-      className="group relative"
+      className={cn('group relative', compact && 'flex justify-center')}
       onContextMenu={(e) => {
         e.preventDefault()
         e.stopPropagation()
@@ -273,6 +278,8 @@ function AccountCard({
       <div
         role="button"
         tabIndex={0}
+        title={compact ? `${account.name} · ${liveMeta.label}` : undefined}
+        aria-label={compact ? `${account.name} · ${liveMeta.label}` : undefined}
         onClick={() => {
           if (!editingNote) onSelect(account.id)
         }}
@@ -284,7 +291,10 @@ function AccountCard({
         }}
         aria-current={selected ? 'page' : undefined}
         className={cn(
-          'press flex w-full items-center gap-2.5 rounded-[10px] px-2 py-2 text-left transition-all duration-[140ms]',
+          'press flex text-left transition-all duration-[140ms]',
+          compact
+            ? 'size-11 items-center justify-center rounded-[12px]'
+            : 'w-full items-center gap-2.5 rounded-[10px] px-2 py-2',
           selected
             ? 'bg-surface shadow-soft dark:bg-active dark:shadow-none'
             : isSecondary
@@ -293,18 +303,41 @@ function AccountCard({
           menuOpen && !selected && 'bg-hover'
         )}
       >
-        <MuseAvatar
-          accountId={account.id}
-          name={account.name}
-          avatar={account.avatar}
-          size={34}
-          statusDotClass={liveMeta.dotClass}
-          statusTitle={liveMeta.label}
-          isStandalone={isStandalone}
-          showStandalonePip={isStandalone}
-        />
+        <span className="relative inline-flex shrink-0">
+          <MuseAvatar
+            accountId={account.id}
+            name={account.name}
+            avatar={account.avatar}
+            size={34}
+            statusDotClass={liveMeta.dotClass}
+            statusTitle={liveMeta.label}
+            isStandalone={isStandalone}
+            showStandalonePip={isStandalone && !compact}
+          />
+          {compact && (
+            <>
+              {account.pinned && (
+                <span
+                  title="已置顶常驻热保活"
+                  aria-label="已置顶常驻热保活"
+                  className="absolute -top-1 -left-1 z-20 grid size-[15px] place-items-center rounded-full border border-line-strong bg-surface text-ink-secondary shadow-soft"
+                >
+                  <Pin className="size-[9px]" />
+                </span>
+              )}
+              <span
+                title={`IP 地区：${compactRegion}`}
+                aria-label={`IP 地区 ${compactRegion}`}
+                className="absolute -bottom-1 -left-1 z-20 rounded-[5px] border border-line-strong bg-surface px-1 py-[1.5px] text-[8.5px] font-semibold leading-none text-ink-secondary shadow-soft"
+              >
+                {compactRegion}
+              </span>
+            </>
+          )}
+        </span>
 
-        <div className="min-w-0 flex-1">
+        {!compact && (
+          <div className="min-w-0 flex-1">
           {/* Line 1: Name + compact inline metadata */}
           <div className="flex items-center justify-between gap-1.5">
             <span className="truncate text-[13px] font-semibold leading-4 tracking-[-0.01em] text-ink">
@@ -420,10 +453,11 @@ function AccountCard({
             )}
           </div>
         </div>
+        )}
       </div>
 
       {/* Hover Quick Actions (Edit note + Context menu) */}
-      {!editingNote && (
+      {!editingNote && !compact && (
         <div
           className={cn(
             'absolute top-2 right-1.5 flex items-center gap-0.5 transition-opacity duration-120',
@@ -639,7 +673,70 @@ function AccountCard({
   )
 }
 
+function AddAccountAvatarButton({
+  mode,
+  compact = false,
+  onClick
+}: {
+  mode: 'team' | 'standalone'
+  compact?: boolean
+  onClick: () => void
+}) {
+  const label = mode === 'team' ? '添加协作 Muse 账号' : '新建独立不可见账号'
+  const expandedLabel = mode === 'team' ? '添加协作 Muse 账号' : '添加独立空间账号'
+  return (
+    <div className={cn(compact && 'flex justify-center')}>
+      <button
+        type="button"
+        title={label}
+        aria-label={label}
+        onClick={onClick}
+        className={cn(
+          'press group text-ink-muted transition-colors',
+          compact
+            ? 'grid size-11 place-items-center rounded-[12px] hover:bg-hover'
+            : 'flex w-full items-center gap-2.5 rounded-[10px] px-2 py-2 text-left hover:bg-hover'
+        )}
+      >
+        <span
+          className={cn(
+            'grid size-[34px] shrink-0 place-items-center rounded-full border-[1.5px] border-dashed border-line-strong bg-transparent text-ink-muted transition-colors',
+            'group-hover:border-ink-muted group-hover:text-ink'
+          )}
+        >
+          <Plus className="size-[15px]" strokeWidth={2} />
+        </span>
+        {!compact && <span className="text-[12.5px] text-ink-muted">{expandedLabel}</span>}
+      </button>
+    </div>
+  )
+}
+
+export const SIDEBAR_COLLAPSED_STORAGE_KEY = 'museisle.sidebarCollapsed.v1'
+export const SIDEBAR_COLLAPSED_EVENT = 'museisle:sidebar-collapsed'
+
 export function Sidebar() {
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === '1'
+    } catch {
+      return false
+    }
+  })
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, sidebarCollapsed ? '1' : '0')
+    } catch {
+      // Ignore storage failures; collapse still works for this session.
+    }
+    try {
+      window.dispatchEvent(new CustomEvent(SIDEBAR_COLLAPSED_EVENT, { detail: sidebarCollapsed }))
+    } catch {
+      // ignore event dispatch failures
+    }
+  }, [sidebarCollapsed])
+
   const activeRoute = useAppStore((s) => s.activeRoute)
   const setActiveRoute = useAppStore((s) => s.setActiveRoute)
   const openSettings = useAppStore((s) => s.openSettings)
@@ -674,53 +771,105 @@ export function Sidebar() {
   const pendingCount = Math.max(pendingApprovals.length, mcpStatus.pendingApprovals ?? 0)
 
   return (
-    <aside className="flex h-full w-[260px] shrink-0 flex-col border-r border-line bg-canvas select-none">
+    <aside
+      className={cn(
+        'flex h-full shrink-0 flex-col border-r border-line bg-canvas select-none',
+        sidebarCollapsed ? 'w-[64px]' : 'w-[260px]'
+      )}
+    >
       {/* Top Brand Header — Clean macOS Lockup */}
-      <header className="drag-region flex h-[48px] shrink-0 items-center justify-between gap-2 px-3">
-        <div className="no-drag flex items-center gap-2">
-          <MuseIsleLogo size={25} className="shrink-0" />
-          <span className="font-display text-[14px] font-semibold tracking-[-0.02em] text-ink">
-            MuseIsle Reborn
-          </span>
-        </div>
+      <header
+        className={cn(
+          'drag-region flex h-[48px] shrink-0 items-center gap-2',
+          sidebarCollapsed ? 'justify-center' : 'justify-between px-3'
+        )}
+      >
+        {sidebarCollapsed ? (
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed(false)}
+            title="展开侧边栏"
+            aria-label="展开侧边栏"
+            className="no-drag press-icon grid size-9 place-items-center rounded-[8px] text-ink-secondary hover:bg-hover hover:text-ink"
+          >
+            <PanelLeftOpen className="size-[17px]" />
+          </button>
+        ) : (
+          <>
+            <div className="no-drag flex items-center gap-2">
+              <MuseIsleLogo size={25} className="shrink-0" />
+              <span className="font-display text-[14px] font-semibold tracking-[-0.02em] text-ink">
+                MuseIsle Reborn
+              </span>
+            </div>
 
-        <button
-          type="button"
-          onClick={() => openCreateAccountModal('team')}
-          title="新建 Muse 账号"
-          aria-label="新建 Muse 账号"
-          className="no-drag press-icon grid size-7 place-items-center rounded-[7px] text-ink-secondary hover:bg-hover hover:text-ink"
-        >
-          <Plus className="size-4" />
-        </button>
+            <div className="no-drag flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => openCreateAccountModal('team')}
+                title="新建 Muse 账号"
+                aria-label="新建 Muse 账号"
+                className="press-icon grid size-7 place-items-center rounded-[7px] text-ink-secondary hover:bg-hover hover:text-ink"
+              >
+                <Plus className="size-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(true)}
+                title="收起侧边栏"
+                aria-label="收起侧边栏"
+                className="press-icon grid size-7 place-items-center rounded-[7px] text-ink-secondary hover:bg-hover hover:text-ink"
+              >
+                <PanelLeftClose className="size-4" />
+              </button>
+            </div>
+          </>
+        )}
       </header>
 
       {/* macOS Finder / Mail style Search Trigger */}
-      <div className="no-drag shrink-0 px-2.5 pb-2.5">
-        <button
-          type="button"
-          onClick={() => openCommandPalette()}
-          title="快捷搜索与切换 (Ctrl+K)"
-          className="press flex h-[30px] w-full items-center gap-2 rounded-[8px] border border-line bg-surface/75 px-2.5 text-[12px] text-ink-muted transition-colors hover:border-line-strong hover:bg-surface hover:text-ink-secondary dark:bg-sunken/80 dark:hover:bg-surface"
-        >
-          <Search className="size-3.5 shrink-0 text-ink-muted" />
-          <span className="min-w-0 flex-1 truncate text-left">搜索账号或命令…</span>
-          <span className="shrink-0 rounded-[5px] border border-line bg-surface px-1.5 py-0.5 font-sans text-[10px] font-medium leading-none text-ink-muted shadow-hairline">
-            Ctrl K
-          </span>
-        </button>
-      </div>
+      {sidebarCollapsed ? (
+        <div className="no-drag flex shrink-0 justify-center px-2 pb-2.5">
+          <button
+            type="button"
+            onClick={() => openCommandPalette()}
+            title="快捷搜索与切换 (Ctrl+K)"
+            aria-label="快捷搜索与切换 (Ctrl+K)"
+            className="press-icon grid size-10 place-items-center rounded-[10px] text-ink-muted hover:bg-hover hover:text-ink"
+          >
+            <Search className="size-4" />
+          </button>
+        </div>
+      ) : (
+        <div className="no-drag shrink-0 px-2.5 pb-2.5">
+          <button
+            type="button"
+            onClick={() => openCommandPalette()}
+            title="快捷搜索与切换 (Ctrl+K)"
+            className="press flex h-[30px] w-full items-center gap-2 rounded-[8px] border border-line bg-surface/75 px-2.5 text-[12px] text-ink-muted transition-colors hover:border-line-strong hover:bg-surface hover:text-ink-secondary dark:bg-sunken/80 dark:hover:bg-surface"
+          >
+            <Search className="size-3.5 shrink-0 text-ink-muted" />
+            <span className="min-w-0 flex-1 truncate text-left">搜索账号或命令…</span>
+            <span className="shrink-0 rounded-[5px] border border-line bg-surface px-1.5 py-0.5 font-sans text-[10px] font-medium leading-none text-ink-muted shadow-hairline">
+              Ctrl K
+            </span>
+          </button>
+        </div>
+      )}
 
       {/* Scrollable Navigation + Account Lists */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pb-2">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden px-2 pb-2">
         {/* Top Workspace Navigation — macOS Source List */}
         <nav className="space-y-0.5 pb-3">
           <button
             type="button"
             onClick={() => setActiveRoute('orchestrator')}
             aria-current={activeRoute === 'orchestrator' ? 'page' : undefined}
+            title={sidebarCollapsed ? '协调者' : undefined}
+            aria-label={sidebarCollapsed ? '协调者' : undefined}
             className={cn(
-              'press flex h-8 w-full items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[13px] transition-all',
+              'press flex h-8 w-full items-center rounded-[8px] text-left text-[13px] transition-all',
+              sidebarCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5',
               activeRoute === 'orchestrator'
                 ? 'bg-surface font-semibold text-ink shadow-soft dark:bg-active dark:shadow-none'
                 : 'font-medium text-ink-secondary hover:bg-hover hover:text-ink'
@@ -732,15 +881,18 @@ export function Sidebar() {
                 activeRoute === 'orchestrator' ? 'text-ink' : 'text-ink-muted'
               )}
             />
-            <span className="min-w-0 flex-1 truncate">协调者</span>
+            {!sidebarCollapsed && <span className="min-w-0 flex-1 truncate">协调者</span>}
           </button>
 
           <button
             type="button"
             onClick={() => setActiveRoute('rooms')}
             aria-current={activeRoute === 'rooms' ? 'page' : undefined}
+            title={sidebarCollapsed ? '协作群聊' : undefined}
+            aria-label={sidebarCollapsed ? '协作群聊' : undefined}
             className={cn(
-              'press flex h-8 w-full items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[13px] transition-all',
+              'press relative flex h-8 w-full items-center rounded-[8px] text-left text-[13px] transition-all',
+              sidebarCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5',
               activeRoute === 'rooms'
                 ? 'bg-surface font-semibold text-ink shadow-soft dark:bg-active dark:shadow-none'
                 : 'font-medium text-ink-secondary hover:bg-hover hover:text-ink'
@@ -752,11 +904,18 @@ export function Sidebar() {
                 activeRoute === 'rooms' ? 'text-ink' : 'text-ink-muted'
               )}
             />
-            <span className="min-w-0 flex-1 truncate">协作群聊</span>
-            {rooms.length > 0 && (
-              <span className="text-[11px] font-medium text-ink-muted tabular-nums">
-                {rooms.length}
-              </span>
+            {!sidebarCollapsed && (
+              <>
+                <span className="min-w-0 flex-1 truncate">协作群聊</span>
+                {rooms.length > 0 && (
+                  <span className="text-[11px] font-medium text-ink-muted tabular-nums">
+                    {rooms.length}
+                  </span>
+                )}
+              </>
+            )}
+            {sidebarCollapsed && rooms.length > 0 && (
+              <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-accent-500" />
             )}
           </button>
 
@@ -764,8 +923,11 @@ export function Sidebar() {
             type="button"
             onClick={() => setActiveRoute('memory')}
             aria-current={activeRoute === 'memory' ? 'page' : undefined}
+            title={sidebarCollapsed ? '记忆与日记' : undefined}
+            aria-label={sidebarCollapsed ? '记忆与日记' : undefined}
             className={cn(
-              'press flex h-8 w-full items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[13px] transition-all',
+              'press flex h-8 w-full items-center rounded-[8px] text-left text-[13px] transition-all',
+              sidebarCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5',
               activeRoute === 'memory'
                 ? 'bg-surface font-semibold text-ink shadow-soft dark:bg-active dark:shadow-none'
                 : 'font-medium text-ink-secondary hover:bg-hover hover:text-ink'
@@ -777,177 +939,264 @@ export function Sidebar() {
                 activeRoute === 'memory' ? 'text-ink' : 'text-ink-muted'
               )}
             />
-            <span className="min-w-0 flex-1 truncate">记忆与日记</span>
+            {!sidebarCollapsed && <span className="min-w-0 flex-1 truncate">记忆与日记</span>}
           </button>
         </nav>
 
         {/* Collaborative Team Section */}
-        <section className="mb-3">
-          <div className="mb-1 flex items-center justify-between px-2.5">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.01em] text-ink-muted">
-              <span>协作团队</span>
-              <span className="font-normal text-ink-faint tabular-nums">{team.length}</span>
+        <section className={sidebarCollapsed ? 'mb-1' : 'mb-3'}>
+          {!sidebarCollapsed && (
+            <div className="mb-1 flex items-center justify-between px-2.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.01em] text-ink-muted">
+                <span>协作团队</span>
+                <span className="font-normal text-ink-faint tabular-nums">{team.length}</span>
+              </div>
+              <button
+                type="button"
+                title="添加协作 Muse 账号"
+                aria-label="添加协作 Muse 账号"
+                onClick={() => openCreateAccountModal('team')}
+                className="press-icon grid size-5 place-items-center rounded-[5px] text-ink-muted hover:bg-hover hover:text-ink"
+              >
+                <Plus className="size-3.5" />
+              </button>
             </div>
-            <button
-              type="button"
-              title="添加协作 Muse 账号"
-              aria-label="添加协作 Muse 账号"
-              onClick={() => openCreateAccountModal('team')}
-              className="press-icon grid size-5 place-items-center rounded-[5px] text-ink-muted hover:bg-hover hover:text-ink"
-            >
-              <Plus className="size-3.5" />
-            </button>
-          </div>
+          )}
 
           {team.length === 0 ? (
-            <button
-              type="button"
-              onClick={() => openCreateAccountModal('team')}
-              className="press mx-1 my-1 flex w-[calc(100%-8px)] flex-col items-center justify-center gap-1 rounded-[10px] border border-dashed border-line-strong bg-surface/60 px-3 py-3.5 text-center transition-colors hover:border-ink-muted hover:bg-surface"
-            >
-              <Plus className="size-4 text-ink-secondary" />
-              <span className="text-[12px] font-medium text-ink">添加协作 Muse 账号</span>
-              <span className="text-[10.5px] text-ink-muted">独立代理隔离 · 支持协调者与群聊</span>
-            </button>
+            !sidebarCollapsed ? (
+              <button
+                type="button"
+                onClick={() => openCreateAccountModal('team')}
+                className="press mx-1 my-1 flex w-[calc(100%-8px)] flex-col items-center justify-center gap-1 rounded-[10px] border border-dashed border-line-strong bg-surface/60 px-3 py-3.5 text-center transition-colors hover:border-ink-muted hover:bg-surface"
+              >
+                <Plus className="size-4 text-ink-secondary" />
+                <span className="text-[12px] font-medium text-ink">添加协作 Muse 账号</span>
+                <span className="text-[10.5px] text-ink-muted">独立代理隔离 · 支持协调者与群聊</span>
+              </button>
+            ) : (
+              <AddAccountAvatarButton
+                mode="team"
+                compact
+                onClick={() => openCreateAccountModal('team')}
+              />
+            )
           ) : (
-            <SortableList
-              items={team}
-              getId={(account) => account.id}
-              itemLabel={(account) => account.name}
-              onReorder={(orderedIds) => void reorderAccounts('team', orderedIds)}
-              className="flex flex-col gap-0.5"
-              renderItem={(account) => (
-                <AccountCard
-                  account={account}
-                  proxySlot={account.proxySlotId ? proxyMap.get(account.proxySlotId) : undefined}
-                  runtime={runtimeStatus?.accounts[account.id]}
-                  selected={activeRoute === 'muse' && selectedAccountId === account.id}
-                  isSecondary={splitViewEnabled && secondaryAccountId === account.id}
-                  onSelect={selectAccount}
+            <>
+              {sidebarCollapsed && <div className="mx-auto my-1.5 h-px w-8 bg-line" />}
+              <SortableList
+                items={team}
+                getId={(account) => account.id}
+                itemLabel={(account) => account.name}
+                onReorder={(orderedIds) => void reorderAccounts('team', orderedIds)}
+                className={
+                  sidebarCollapsed
+                    ? 'flex flex-col items-center gap-1'
+                    : 'flex flex-col gap-0.5'
+                }
+                renderItem={(account) => (
+                  <AccountCard
+                    account={account}
+                    proxySlot={account.proxySlotId ? proxyMap.get(account.proxySlotId) : undefined}
+                    runtime={runtimeStatus?.accounts[account.id]}
+                    selected={activeRoute === 'muse' && selectedAccountId === account.id}
+                    isSecondary={splitViewEnabled && secondaryAccountId === account.id}
+                    compact={sidebarCollapsed}
+                    onSelect={selectAccount}
+                  />
+                )}
+              />
+              <div className="mt-1">
+                <AddAccountAvatarButton
+                  mode="team"
+                  compact={sidebarCollapsed}
+                  onClick={() => openCreateAccountModal('team')}
                 />
-              )}
-            />
+              </div>
+            </>
           )}
         </section>
 
         {/* Standalone Airgapped Section */}
         <section>
-          <div className="mb-0.5 flex items-center justify-between px-2">
-            <button
-              type="button"
-              onClick={toggleStandaloneCollapsed}
-              className="flex items-center gap-1 rounded px-0.5 py-0.5 text-[11px] font-semibold tracking-[0.01em] text-ink-muted hover:text-ink"
-            >
-              {standaloneCollapsed ? (
-                <ChevronRight className="size-3" />
-              ) : (
-                <ChevronDown className="size-3" />
-              )}
-              <Lock className="size-2.5 text-ink-muted" />
-              <span>独立空间</span>
-              <span className="font-normal text-ink-faint tabular-nums">{standalone.length}</span>
-            </button>
-            <button
-              type="button"
-              title="新建独立不可见账号"
-              aria-label="新建独立不可见账号"
-              onClick={() => openCreateAccountModal('standalone')}
-              className="press-icon grid size-5 place-items-center rounded-[5px] text-ink-muted hover:bg-hover hover:text-ink"
-            >
-              <Plus className="size-3.5" />
-            </button>
-          </div>
-
-          {!standaloneCollapsed && (
+          {!sidebarCollapsed && (
             <>
-              <p className="px-2.5 pb-1.5 text-[10.5px] leading-4 text-ink-faint">
-                对协调者与群聊不可见 · 零脚本注入
-              </p>
+              <div className="mb-0.5 flex items-center justify-between px-2">
+                <button
+                  type="button"
+                  onClick={toggleStandaloneCollapsed}
+                  className="flex items-center gap-1 rounded px-0.5 py-0.5 text-[11px] font-semibold tracking-[0.01em] text-ink-muted hover:text-ink"
+                >
+                  {standaloneCollapsed ? (
+                    <ChevronRight className="size-3" />
+                  ) : (
+                    <ChevronDown className="size-3" />
+                  )}
+                  <Lock className="size-2.5 text-ink-muted" />
+                  <span>独立空间</span>
+                  <span className="font-normal text-ink-faint tabular-nums">
+                    {standalone.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  title="新建独立不可见账号"
+                  aria-label="新建独立不可见账号"
+                  onClick={() => openCreateAccountModal('standalone')}
+                  className="press-icon grid size-5 place-items-center rounded-[5px] text-ink-muted hover:bg-hover hover:text-ink"
+                >
+                  <Plus className="size-3.5" />
+                </button>
+              </div>
 
-              {standalone.length === 0 ? (
-                <div className="px-2.5 py-1.5 text-[11.5px] text-ink-faint">暂无独立空间账号</div>
-              ) : (
+              {!standaloneCollapsed && (
+                <>
+                  <p className="px-2.5 pb-1.5 text-[10.5px] leading-4 text-ink-faint">
+                    对协调者与群聊不可见 · 零脚本注入
+                  </p>
+
+                  {standalone.length === 0 ? (
+                    <div className="px-2.5 py-1.5 text-[11.5px] text-ink-faint">
+                      暂无独立空间账号
+                    </div>
+                  ) : (
+                    <>
+                      <SortableList
+                        items={standalone}
+                        getId={(account) => account.id}
+                        itemLabel={(account) => account.name}
+                        onReorder={(orderedIds) =>
+                          void reorderAccounts('standalone', orderedIds)
+                        }
+                        className="flex flex-col gap-0.5"
+                        renderItem={(account) => (
+                          <AccountCard
+                            account={account}
+                            proxySlot={
+                              account.proxySlotId ? proxyMap.get(account.proxySlotId) : undefined
+                            }
+                            runtime={runtimeStatus?.accounts[account.id]}
+                            selected={activeRoute === 'muse' && selectedAccountId === account.id}
+                            isSecondary={splitViewEnabled && secondaryAccountId === account.id}
+                            onSelect={selectAccount}
+                          />
+                        )}
+                      />
+                      <div className="mt-1">
+                        <AddAccountAvatarButton
+                          mode="standalone"
+                          onClick={() => openCreateAccountModal('standalone')}
+                        />
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+            </>
+          )}
+
+          {/* Collapsed sidebar always shows every standalone avatar (even if the section was
+              collapsed in expanded mode), so accounts stay one click away. */}
+          {sidebarCollapsed && (
+            <>
+              {(team.length > 0 || standalone.length > 0) && (
+                <div className="mx-auto my-1.5 h-px w-8 bg-line" />
+              )}
+              {standalone.length > 0 && (
                 <SortableList
                   items={standalone}
                   getId={(account) => account.id}
                   itemLabel={(account) => account.name}
                   onReorder={(orderedIds) => void reorderAccounts('standalone', orderedIds)}
-                  className="flex flex-col gap-0.5"
+                  className="flex flex-col items-center gap-1"
                   renderItem={(account) => (
                     <AccountCard
                       account={account}
-                      proxySlot={
-                        account.proxySlotId ? proxyMap.get(account.proxySlotId) : undefined
-                      }
+                      proxySlot={account.proxySlotId ? proxyMap.get(account.proxySlotId) : undefined}
                       runtime={runtimeStatus?.accounts[account.id]}
                       selected={activeRoute === 'muse' && selectedAccountId === account.id}
                       isSecondary={splitViewEnabled && secondaryAccountId === account.id}
+                      compact
                       onSelect={selectAccount}
                     />
                   )}
                 />
               )}
+              <div className="mt-1">
+                <AddAccountAvatarButton
+                  mode="standalone"
+                  compact
+                  onClick={() => openCreateAccountModal('standalone')}
+                />
+              </div>
             </>
           )}
         </section>
       </div>
 
       {/* Bottom Global Status Bar — Minimal macOS Footer */}
-      <footer className="no-drag flex h-[40px] shrink-0 items-center justify-between gap-1.5 border-t border-line bg-canvas px-2.5">
-        <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-ink-muted">
-          <span
-            className="inline-flex items-center gap-1.5 truncate px-1"
-            title="当前隔离运行的账号数"
-          >
+      <footer
+        className={cn(
+          'no-drag flex h-[40px] shrink-0 items-center gap-1.5 border-t border-line bg-canvas',
+          sidebarCollapsed ? 'justify-center px-0' : 'justify-between px-2.5'
+        )}
+      >
+        {!sidebarCollapsed && (
+          <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-ink-muted">
             <span
-              className={cn(
-                'size-[6.5px] shrink-0 rounded-full',
-                isolatedActiveCount > 0 ? 'bg-status-online' : 'bg-status-offline'
-              )}
-            />
-            <span className="font-medium text-ink-secondary tabular-nums">
-              {isolatedActiveCount} 隔离
-            </span>
-          </span>
-
-          <button
-            type="button"
-            onClick={() => openSettings('proxies')}
-            title="查看代理池健康状态"
-            className="truncate rounded-[6px] px-1.5 py-0.5 text-ink-muted tabular-nums transition-colors hover:bg-hover hover:text-ink"
-          >
-            代理 {healthyProxyCount}/{totalProxyCount}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => openSettings('mcp')}
-            title={
-              mcpStatus.running
-                ? `本地 MCP 运行中 (127.0.0.1:${mcpStatus.port})`
-                : '本地 MCP 未开启'
-            }
-            className={cn(
-              'relative inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors',
-              mcpStatus.running
-                ? 'bg-status-online/12 text-status-online-ink hover:bg-status-online/18'
-                : 'bg-hover text-ink-muted hover:bg-active hover:text-ink'
-            )}
-          >
-            <span
-              className={cn(
-                'size-1.5 rounded-full',
-                mcpStatus.running ? 'bg-status-online' : 'bg-status-offline'
-              )}
-            />
-            <span>MCP</span>
-            {pendingCount > 0 && (
-              <span className="ml-0.5 grid min-w-3.5 place-items-center rounded-full bg-status-attention px-1 text-[9.5px] font-semibold text-white tabular-nums">
-                {pendingCount}
+              className="inline-flex items-center gap-1.5 truncate px-1"
+              title="当前隔离运行的账号数"
+            >
+              <span
+                className={cn(
+                  'size-[6.5px] shrink-0 rounded-full',
+                  isolatedActiveCount > 0 ? 'bg-status-online' : 'bg-status-offline'
+                )}
+              />
+              <span className="font-medium text-ink-secondary tabular-nums">
+                {isolatedActiveCount} 隔离
               </span>
-            )}
-          </button>
-        </div>
+            </span>
+
+            <button
+              type="button"
+              onClick={() => openSettings('proxies')}
+              title="查看代理池健康状态"
+              className="truncate rounded-[6px] px-1.5 py-0.5 text-ink-muted tabular-nums transition-colors hover:bg-hover hover:text-ink"
+            >
+              代理 {healthyProxyCount}/{totalProxyCount}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openSettings('mcp')}
+              title={
+                mcpStatus.running
+                  ? `本地 MCP 运行中 (127.0.0.1:${mcpStatus.port})`
+                  : '本地 MCP 未开启'
+              }
+              className={cn(
+                'relative inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors',
+                mcpStatus.running
+                  ? 'bg-status-online/12 text-status-online-ink hover:bg-status-online/18'
+                  : 'bg-hover text-ink-muted hover:bg-active hover:text-ink'
+              )}
+            >
+              <span
+                className={cn(
+                  'size-1.5 rounded-full',
+                  mcpStatus.running ? 'bg-status-online' : 'bg-status-offline'
+                )}
+              />
+              <span>MCP</span>
+              {pendingCount > 0 && (
+                <span className="ml-0.5 grid min-w-3.5 place-items-center rounded-full bg-status-attention px-1 text-[9.5px] font-semibold text-white tabular-nums">
+                  {pendingCount}
+                </span>
+              )}
+            </button>
+          </div>
+        )}
 
         <button
           type="button"

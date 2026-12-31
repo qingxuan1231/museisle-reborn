@@ -3,6 +3,7 @@ import {
   IPC_CHANNELS,
   type IsolationAlertEvent,
   type McpServerStatus,
+  type AccountDownloadProgress,
   type MuseIsleApi,
   type OrchestratorStreamEvent,
   type UpdateDownloadProgress
@@ -84,6 +85,8 @@ const api: MuseIsleApi = {
     hideAll: () => ipcRenderer.invoke(IPC_CHANNELS.views.hideAll),
     setSplitLayout: (layout) => ipcRenderer.invoke(IPC_CHANNELS.views.setSplitLayout, layout),
     reload: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.views.reload, accountId),
+    cancelDownload: (accountId, downloadId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.views.cancelDownload, accountId, downloadId),
     openDevTools: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.views.openDevTools, accountId),
     navigate: (accountId, url) => ipcRenderer.invoke(IPC_CHANNELS.views.navigate, accountId, url),
     destroy: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.views.destroy, accountId),
@@ -158,7 +161,11 @@ const api: MuseIsleApi = {
     onIsolationAlert: (listener) =>
       subscribe<IsolationAlertEvent>(IPC_CHANNELS.events.isolationAlert, listener),
     onUpdateProgress: (listener) =>
-      subscribe<UpdateDownloadProgress>(IPC_CHANNELS.events.updateProgress, listener)
+      subscribe<UpdateDownloadProgress>(IPC_CHANNELS.events.updateProgress, listener),
+    onAccountDownloadProgress: (listener) =>
+      subscribe<AccountDownloadProgress>(IPC_CHANNELS.events.accountDownloadProgress, listener),
+    onSystemThemeChanged: (listener) =>
+      subscribe<'dark' | 'light'>(IPC_CHANNELS.events.systemThemeChanged, listener)
   }
 }
 

@@ -172,7 +172,7 @@ npm run package:win  # Windows PowerShell: npm.cmd run package:win
 ## アーキテクチャとディレクトリ構成
 
 ```text
-museisle/
+museisle-reborn/
 ├── src/
 │   ├── shared/                    # 共有 TypeScript 型定義、IPC チャンネル、1:1 プロキシプール
 │   │   ├── types.ts               # ドメインモデル（アカウント・プロキシ・ルーム・メモリ・MCP）

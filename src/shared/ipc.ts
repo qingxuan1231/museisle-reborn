@@ -64,6 +64,7 @@ export const IPC_CHANNELS = {
     hideAll: 'museisle:views:hide-all',
     setSplitLayout: 'museisle:views:set-split-layout',
     reload: 'museisle:views:reload',
+    cancelDownload: 'museisle:views:cancel-download',
     openDevTools: 'museisle:views:open-devtools',
     navigate: 'museisle:views:navigate',
     destroy: 'museisle:views:destroy',
@@ -133,7 +134,9 @@ export const IPC_CHANNELS = {
     mcpApprovalRequested: 'museisle:event:mcp-approval-requested',
     mcpStatusChanged: 'museisle:event:mcp-status-changed',
     isolationAlert: 'museisle:event:isolation-alert',
-    updateProgress: 'museisle:event:update-progress'
+    updateProgress: 'museisle:event:update-progress',
+    accountDownloadProgress: 'museisle:event:account-download-progress',
+    systemThemeChanged: 'museisle:event:system-theme-changed'
   }
 } as const
 
@@ -230,6 +233,22 @@ export interface UpdateInstallResult {
   error?: string
 }
 
+export type AccountDownloadState = 'progressing' | 'completed' | 'cancelled' | 'interrupted'
+
+/** Live progress for a file downloaded from inside an account's Muse view. */
+export interface AccountDownloadProgress {
+  id: string
+  accountId: string
+  fileName: string
+  receivedBytes: number
+  totalBytes: number
+  percent?: number
+  bytesPerSecond?: number
+  state: AccountDownloadState
+  savePath?: string
+  updatedAt: number
+}
+
 export interface MuseIsleApi {
   platform: string
   versions: {
@@ -292,6 +311,7 @@ export interface MuseIsleApi {
     hideAll: () => Promise<void>
     setSplitLayout: (layout: SplitViewLayout) => Promise<SplitViewLayout>
     reload: (accountId: string) => Promise<void>
+    cancelDownload: (accountId: string, downloadId: string) => Promise<boolean>
     openDevTools: (accountId: string) => Promise<void>
     navigate: (accountId: string, url: string) => Promise<void>
     destroy: (accountId: string) => Promise<void>
@@ -367,6 +387,8 @@ export interface MuseIsleApi {
     onMcpStatusChanged: (listener: (status: McpServerStatus) => void) => () => void
     onIsolationAlert: (listener: (alert: IsolationAlertEvent) => void) => () => void
     onUpdateProgress: (listener: (progress: UpdateDownloadProgress) => void) => () => void
+    onAccountDownloadProgress: (listener: (progress: AccountDownloadProgress) => void) => () => void
+    onSystemThemeChanged: (listener: (resolved: 'dark' | 'light') => void) => () => void
   }
 }
 

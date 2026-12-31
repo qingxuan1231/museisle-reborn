@@ -394,7 +394,7 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
               <button
                 type="button"
                 onClick={() => void openExternal(APP_RELEASES_URL)}
-                className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-500 px-3.5 py-2 text-[12.5px] font-medium text-white shadow-soft transition-colors hover:bg-accent-600"
+                className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-600 px-3.5 py-2 text-[12.5px] font-medium text-accent-fg shadow-soft transition-colors hover:bg-accent-700"
               >
                 <ExternalLink className="size-4" />
                 打开 Releases 页面
@@ -414,7 +414,7 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
               <button
                 type="button"
                 onClick={() => void runCheck()}
-                className="press rounded-xl bg-accent-500 px-3.5 py-2 text-[12.5px] font-medium text-white shadow-soft transition-colors hover:bg-accent-600"
+                className="press rounded-xl bg-accent-600 px-3.5 py-2 text-[12.5px] font-medium text-accent-fg shadow-soft transition-colors hover:bg-accent-700"
               >
                 重试
               </button>
@@ -433,7 +433,7 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
               <button
                 type="button"
                 onClick={() => void handleStartDownload()}
-                className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-500 px-3.5 py-2 text-[12.5px] font-medium text-white shadow-soft transition-colors hover:bg-accent-600"
+                className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-600 px-3.5 py-2 text-[12.5px] font-medium text-accent-fg shadow-soft transition-colors hover:bg-accent-700"
               >
                 <Download className="size-4" />
                 {isUpToDate ? '重新下载并安装' : '开始下载'}
@@ -468,7 +468,7 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
                   type="button"
                   disabled={busy}
                   onClick={() => void handleInstall()}
-                  className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-500 px-3.5 py-2 text-[12.5px] font-medium text-white shadow-soft transition-colors hover:bg-accent-600 disabled:opacity-60"
+                  className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-600 px-3.5 py-2 text-[12.5px] font-medium text-accent-fg shadow-soft transition-colors hover:bg-accent-700 disabled:opacity-60"
                 >
                   {busy ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
                   立即安装
@@ -479,7 +479,7 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
                   type="button"
                   onClick={() => void handleStartDownload()}
                   className={cn(
-                    'press rounded-xl bg-accent-500 px-3.5 py-2 text-[12.5px] font-medium text-white shadow-soft transition-colors hover:bg-accent-600'
+                    'press rounded-xl bg-accent-600 px-3.5 py-2 text-[12.5px] font-medium text-accent-fg shadow-soft transition-colors hover:bg-accent-700'
                   )}
                 >
                   重新下载
@@ -490,7 +490,7 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
                   type="button"
                   disabled={busy}
                   onClick={() => void handleInstall()}
-                  className="press rounded-xl bg-accent-500 px-3.5 py-2 text-[12.5px] font-medium text-white shadow-soft transition-colors hover:bg-accent-600 disabled:opacity-60"
+                  className="press rounded-xl bg-accent-600 px-3.5 py-2 text-[12.5px] font-medium text-accent-fg shadow-soft transition-colors hover:bg-accent-700 disabled:opacity-60"
                 >
                   重试安装
                 </button>

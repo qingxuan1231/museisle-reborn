@@ -4,11 +4,11 @@
  */
 export const APP_NAME = 'MuseIsle Reborn'
 /** Semantic base version kept in sync with package.json. */
-export const APP_VERSION = '0.2.0'
+export const APP_VERSION = '0.2.1'
 /** Semantic package version of this fixed build. */
-export const APP_BUILD_VERSION = '0.2.0'
+export const APP_BUILD_VERSION = '0.2.1'
 /** Human-facing release name shown on the About page. */
-export const APP_VERSION_LABEL = '0.2.0'
+export const APP_VERSION_LABEL = '0.2.1'
 
 /** Our project repository (source of updates). */
 export const APP_REPO_URL = 'https://github.com/qingxuan1231/museisle-reborn'
@@ -17,7 +17,7 @@ export const APP_REPO_LABEL = 'qingxuan1231/museisle-reborn'
 /** Windows installer asset published in GitHub Releases for this build.
  * The updater also recognises the pre-rename MuseIsle-Setup-* names so
  * 0.1.0-fix.x installs can upgrade in place. */
-export const APP_SETUP_ASSET_NAME = 'MuseIsle-Reborn-Setup-0.2.0-x64.exe'
+export const APP_SETUP_ASSET_NAME = 'MuseIsle-Reborn-Setup-0.2.1-x64.exe'
 /** Direct download of the newest release's installer (GitHub "latest release asset" permalink). */
 export const APP_DOWNLOAD_URL = `${APP_REPO_URL}/releases/latest/download/${APP_SETUP_ASSET_NAME}`
 /** Upstream project this fork is based on. */
@@ -37,6 +37,11 @@ export interface ReleaseHighlight {
 
 /** What this build changes compared with upstream 0.1.0 / 0.1.0-fix.2. */
 export const APP_RELEASE_HIGHLIGHTS: ReleaseHighlight[] = [
+  {
+    title: '离开窗口延迟闲置',
+    detail:
+      '离开客户端窗口不再立刻把未置顶账号切进闲置：可在「隔离与调度」中手填离开多少分钟后再进入闲置（0 = 立即），回到窗口立即恢复；置顶常驻账号不受影响。'
+  },
   {
     title: '侧边账号拖动排序',
     detail:

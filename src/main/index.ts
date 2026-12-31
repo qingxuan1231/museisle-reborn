@@ -109,8 +109,8 @@ function resolveAppIconPath(): string | undefined {
 }
 
 function getWindowBackgroundColor(theme: ThemeMode): string {
-  if (theme === 'dark') return '#1e1e20'
-  return '#ffffff'
+  const isDark = theme === 'dark' || (theme === 'system' && nativeTheme.shouldUseDarkColors)
+  return isDark ? '#1e1e20' : '#ffffff'
 }
 
 function syncNativeWindowTheme(theme: ThemeMode): void {
@@ -174,6 +174,19 @@ async function bootstrap(): Promise<void> {
   const initialSettings = appStore.getSettings()
   syncNativeWindowTheme(initialSettings.theme)
   const memoryStore = new MemoryStore(userDataDir)
+
+  // Follow OS light/dark switches while the user setting is "system": update the native
+  // window background and notify the renderer so its CSS theme switches live.
+  nativeTheme.on('updated', () => {
+    const mode = appStore.getSettings().theme
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.setBackgroundColor(getWindowBackgroundColor(mode))
+    }
+    sendToRenderer(
+      IPC_CHANNELS.events.systemThemeChanged,
+      nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
+    )
+  })
 
   // Deduplicate Track A diary writes by task ID across scheduler + engine callers.
   const recordedTaskIds = new Set<string>()
@@ -240,6 +253,9 @@ async function bootstrap(): Promise<void> {
     },
     onIsolationAlert: (alert) => {
       sendToRenderer(IPC_CHANNELS.events.isolationAlert, alert)
+    },
+    onDownloadProgress: (progress) => {
+      sendToRenderer(IPC_CHANNELS.events.accountDownloadProgress, progress)
     },
     onTeamViewLoaded: (accountId, webContents) => {
       if (museBridgeRef) {
@@ -390,6 +406,15 @@ async function bootstrap(): Promise<void> {
     mainWindow = win
     runtime.attachWindow(win as unknown as BrowserWindowLike)
     void runtime.prewarmPinnedAccounts().catch(() => undefined)
+
+    // Leaving the client window no longer idles warm views immediately; idle starts after
+    // the user-configured delay (0 = immediate) and is cancelled as soon as the window returns.
+    win.on('focus', () => runtime.handleHostWindowFocusChanged(true))
+    win.on('blur', () => runtime.handleHostWindowFocusChanged(false))
+    win.on('minimize', () => runtime.handleHostWindowFocusChanged(false))
+    win.on('restore', () => runtime.handleHostWindowFocusChanged(win.isFocused()))
+    win.on('hide', () => runtime.handleHostWindowFocusChanged(false))
+    win.on('show', () => runtime.handleHostWindowFocusChanged(win.isFocused()))
 
     win.on('closed', () => {
       if (mainWindow === win) {

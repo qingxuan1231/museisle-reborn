@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  LoaderCircle,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -91,6 +92,46 @@ function BlockingBanner({
             更换代理槽位
           </button>
         </div>
+      </div>
+    </div>
+  )
+}
+
+function ViewportLoadingPlaceholder({
+  account,
+  runtime
+}: {
+  account: MuseAccount
+  runtime?: AccountRuntimeSnapshot
+}) {
+  const isError = runtime?.liveState === 'error'
+  if (isError) {
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 bg-main p-6 text-center">
+        <AlertTriangle className="size-7 text-status-error-ink" />
+        <p className="text-[13px] font-medium text-ink-secondary">页面加载失败，正在自动重试…</p>
+        {runtime?.network.lastError && (
+          <p className="max-w-md break-words font-mono text-[11.5px] text-ink-muted">
+            {runtime.network.lastError}
+          </p>
+        )}
+        <div className="flex items-center gap-1.5 text-[12px] text-ink-muted">
+          <LoaderCircle className="loading-spin size-3.5" />
+          <span>正在自动重试，也可点击右上角刷新按钮立即重试</span>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 bg-main text-center">
+      <LoaderCircle className="loading-spin size-8 text-accent-600" />
+      <p className="loading-pulse text-[13px] font-medium text-ink-secondary">正在加载页面…</p>
+      <p className="font-mono text-[11.5px] text-ink-muted">
+        {account.name} · https://muse.ai
+      </p>
+      <div className="h-1 w-44 overflow-hidden rounded-full bg-line">
+        <div className="loading-progress-bar h-full w-1/2 rounded-full bg-accent-600" />
       </div>
     </div>
   )
@@ -386,15 +427,7 @@ export function MuseViewportHost() {
               {hideNative ? (
                 <p className="text-[12.5px] text-ink-muted">弹窗或浮层打开中，原生视图已临时暂停展示…</p>
               ) : (
-                <div className="space-y-2">
-                  <MuseIsleLogo size={40} className="mx-auto opacity-85" />
-                  <p className="text-[13px] font-medium text-ink-secondary">
-                    正在隔离容器中渲染 https://muse.ai
-                  </p>
-                  <p className="font-mono text-[11.5px] text-ink-muted">
-                    partition: persist:muse-{primaryAccount.id.slice(0, 8)}
-                  </p>
-                </div>
+                <ViewportLoadingPlaceholder account={primaryAccount} runtime={primaryRuntime} />
               )}
             </div>
           )}
@@ -418,15 +451,7 @@ export function MuseViewportHost() {
                 {hideNative ? (
                   <p className="text-[12.5px] text-ink-muted">弹窗打开中，右侧原生视图已暂停…</p>
                 ) : (
-                  <div className="space-y-2">
-                    <MuseIsleLogo size={36} className="mx-auto opacity-85" />
-                    <p className="text-[13px] font-medium text-ink-secondary">
-                      双屏右侧 · {secondaryAccount.name}
-                    </p>
-                    <p className="font-mono text-[11.5px] text-ink-muted">
-                      partition: persist:muse-{secondaryAccount.id.slice(0, 8)}
-                    </p>
-                  </div>
+                  <ViewportLoadingPlaceholder account={secondaryAccount} runtime={secondaryRuntime} />
                 )}
               </div>
             )}

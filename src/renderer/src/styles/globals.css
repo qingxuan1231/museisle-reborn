@@ -392,3 +392,42 @@
   background: rgba(255, 255, 255, 0.22);
   color: #ffffff;
 }
+
+@keyframes viewport-progress {
+  0% {
+    transform: translateX(-130%);
+  }
+  100% {
+    transform: translateX(430%);
+  }
+}
+
+@keyframes viewport-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes viewport-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+/* Loading feedback must stay animated even when the OS requests reduced motion, otherwise the
+   spinner/progress bar look frozen and users cannot tell loading is still in progress. */
+.loading-spin {
+  animation: viewport-spin 0.9s linear infinite !important;
+}
+
+.loading-progress-bar {
+  animation: viewport-progress 1.15s ease-in-out infinite !important;
+}
+
+.loading-pulse {
+  animation: viewport-pulse 1.4s ease-in-out infinite !important;
+}

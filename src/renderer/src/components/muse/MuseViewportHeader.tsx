@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  AlertCircle,
   Check,
+  CheckCircle2,
   Columns2,
+  LoaderCircle,
   Lock,
   Pencil,
   Pin,
@@ -11,6 +14,7 @@ import {
   Users,
   X
 } from 'lucide-react'
+import type { AccountDownloadProgress } from '@shared/ipc'
 import { clampMaxAccountsPerProxy, getSlotAssignedAccountIds } from '@shared/proxyPool'
 import type { AccountRuntimeSnapshot, MuseAccount, ProxySlot } from '@shared/types'
 import { MuseAvatar } from '@/components/common/BrandIcons'
@@ -88,6 +92,8 @@ export function MuseViewportHeader({
   }, [netPopoverOpen])
 
   const liveMeta = getLiveStateMeta(runtime?.liveState, account.health)
+  const isLoading = reloading || runtime?.liveState === 'connecting'
+  const isLoadError = !isLoading && runtime?.liveState === 'error'
   const proxyBadge = formatProxyBadge(account, proxySlot, runtime)
   const isStandalone = account.visibility === 'standalone'
   const maxAccountsPerProxy = clampMaxAccountsPerProxy(settings.isolation.maxAccountsPerProxy)
@@ -163,7 +169,17 @@ export function MuseViewportHeader({
         : 'bg-status-online'
 
   return (
+    <>
     <div className="relative z-10 flex h-[46px] shrink-0 items-center justify-between gap-2.5 border-b border-line bg-surface/95 px-3.5 backdrop-blur-md select-none">
+      {(isLoading || isLoadError) && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] overflow-hidden">
+          {isLoading ? (
+            <div className="loading-progress-bar h-full w-1/3 rounded-full bg-accent-600" />
+          ) : (
+            <div className="h-full w-full bg-status-error/70" />
+          )}
+        </div>
+      )}
       {/* Left: Avatar + Account Name + Hairline Divider + Inline Editable Role Note */}
       <div className="flex min-w-0 flex-1 items-center gap-2">
         <MuseAvatar
@@ -232,6 +248,18 @@ export function MuseViewportHeader({
 
       {/* Right: Compact Network Pill (with Popover) + Unified macOS Toolbar Controls */}
       <div className="flex shrink-0 items-center gap-1">
+        {isLoading && (
+          <span className="inline-flex h-[26px] items-center gap-1.5 rounded-full border border-line bg-sunken px-2.5 text-[11.5px] font-medium text-ink-secondary">
+            <LoaderCircle className="loading-spin size-3.5 shrink-0 text-accent-600" />
+            <span className="loading-pulse">正在加载页面…</span>
+          </span>
+        )}
+        {isLoadError && (
+          <span className="inline-flex h-[26px] items-center gap-1.5 rounded-full border border-status-error/30 bg-status-error/10 px-2.5 text-[11.5px] font-medium text-status-error-ink">
+            <ShieldAlert className="size-3.5 shrink-0" />
+            <span className="loading-pulse">加载失败 · 自动重试中</span>
+          </span>
+        )}
         {/* Interactive Network / Proxy Pill */}
         <div ref={netPopoverRef} className="relative">
           <button
@@ -434,7 +462,7 @@ export function MuseViewportHeader({
           onClick={() => void handleReload()}
           className="press-icon grid size-7 place-items-center rounded-[7px] text-ink-muted hover:bg-hover hover:text-ink disabled:opacity-60"
         >
-          <RefreshCw className={cn('size-[14px]', reloading && 'animate-spin')} />
+          <RefreshCw className={cn('size-[14px]', (reloading || isLoading) && 'loading-spin')} />
         </button>
 
         {/* Network Audit quick icon */}
@@ -462,6 +490,145 @@ export function MuseViewportHeader({
           </button>
         )}
       </div>
+    </div>
+    <AccountDownloadStrip accountId={account.id} />
+    </>
+  )
+}
+
+function formatDownloadBytes(bytes: number, perSecond = false): string {
+  const unit = perSecond ? 'B/s' : 'B'
+  if (!Number.isFinite(bytes) || bytes <= 0) return `0 ${unit}`
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB${perSecond ? '/s' : ''}`
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB${perSecond ? '/s' : ''}`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB${perSecond ? '/s' : ''}`
+  return `${Math.round(bytes)} ${unit}`
+}
+
+function formatDownloadRemaining(item: AccountDownloadProgress): string | undefined {
+  if (item.state !== 'progressing' || !item.bytesPerSecond || item.bytesPerSecond <= 0) return undefined
+  if (item.totalBytes <= 0 || item.totalBytes <= item.receivedBytes) return undefined
+  const seconds = Math.ceil((item.totalBytes - item.receivedBytes) / item.bytesPerSecond)
+  if (seconds < 60) return `剩余 ${seconds} 秒`
+  const minutes = Math.floor(seconds / 60)
+  const rest = seconds % 60
+  return `剩余 ${minutes} 分 ${rest} 秒`
+}
+
+function AccountDownloadStrip({ accountId }: { accountId: string }) {
+  const downloads = useAppStore((s) => s.downloads)
+  const api = getMuseIsleApi()
+  const [cancelling, setCancelling] = useState<Record<string, boolean>>({})
+  const items = downloads.filter((entry) => entry.accountId === accountId)
+  if (items.length === 0) return null
+  const visible = items.slice(-2)
+
+  const handleCancel = async (downloadId: string): Promise<void> => {
+    if (!api || cancelling[downloadId]) return
+    setCancelling((prev) => ({ ...prev, [downloadId]: true }))
+    try {
+      await api.views.cancelDownload(accountId, downloadId)
+    } finally {
+      setCancelling((prev) => ({ ...prev, [downloadId]: false }))
+    }
+  }
+
+  return (
+    <div className="relative z-10 flex shrink-0 flex-col gap-1 border-b border-line bg-surface/95 px-3.5 py-1.5 backdrop-blur-md">
+      {visible.map((item) => {
+        const progressing = item.state === 'progressing'
+        const completed = item.state === 'completed'
+        const interrupted = item.state === 'interrupted'
+        const cancelled = item.state === 'cancelled'
+        const receivedText = formatDownloadBytes(item.receivedBytes)
+        const totalText = item.totalBytes > 0 ? formatDownloadBytes(item.totalBytes) : ''
+        const speedText =
+          progressing && item.bytesPerSecond
+            ? formatDownloadBytes(item.bytesPerSecond, true)
+            : ''
+        const remainingText = formatDownloadRemaining(item)
+        const percentText = item.percent !== undefined ? `${item.percent}%` : ''
+        const titleParts = [item.fileName]
+        if (totalText) titleParts.push(`大小：${totalText}`)
+        titleParts.push(`已下载：${receivedText}`)
+        if (item.savePath) titleParts.push(`保存位置：${item.savePath}`)
+        const stateText = completed
+          ? '已完成'
+          : cancelled
+            ? '已取消'
+            : interrupted
+              ? '下载中断'
+              : ''
+        const cancellingThis = Boolean(cancelling[item.id])
+        return (
+          <div
+            key={item.id}
+            title={titleParts.join('\n')}
+            className="flex items-center gap-2 text-[11.5px] leading-none"
+          >
+            {progressing ? (
+              <LoaderCircle className="loading-spin size-3.5 shrink-0 text-accent-600" />
+            ) : completed ? (
+              <CheckCircle2 className="size-3.5 shrink-0 text-status-online-ink" />
+            ) : (
+              <AlertCircle className="size-3.5 shrink-0 text-status-attention" />
+            )}
+            <span className="max-w-[210px] min-w-0 shrink truncate font-medium text-ink">
+              {item.fileName}
+            </span>
+            <span className="shrink-0 text-ink-secondary tabular-nums">
+              {stateText
+                ? `${stateText}${totalText || receivedText ? ` · ${totalText || receivedText}` : ''}`
+                : totalText
+                  ? `${receivedText} / ${totalText}`
+                  : receivedText && item.receivedBytes > 0
+                    ? `已接收 ${receivedText}`
+                    : '正在下载…'}
+            </span>
+            {!stateText && (
+              <>
+                <div className="h-1.5 min-w-[56px] flex-1 overflow-hidden rounded-full bg-hover">
+                  {item.percent !== undefined ? (
+                    <div
+                      className="h-full rounded-full bg-accent-600 transition-[width] duration-200"
+                      style={{ width: `${item.percent}%` }}
+                    />
+                  ) : (
+                    <div className="loading-progress-bar h-full w-1/3 rounded-full bg-accent-600" />
+                  )}
+                </div>
+                {percentText && (
+                  <span className="w-9 shrink-0 text-right font-medium text-ink tabular-nums">
+                    {percentText}
+                  </span>
+                )}
+              </>
+            )}
+            {speedText && (
+              <span className="w-[72px] shrink-0 text-right text-ink-muted tabular-nums">
+                {speedText}
+              </span>
+            )}
+            {remainingText && (
+              <span className="w-[76px] shrink-0 text-right text-ink-muted tabular-nums">
+                {remainingText}
+              </span>
+            )}
+            {progressing && (
+              <button
+                type="button"
+                disabled={cancellingThis}
+                title="取消下载并停止该文件传输"
+                onClick={() => void handleCancel(item.id)}
+                className="press inline-flex h-5 shrink-0 items-center gap-1 rounded-[5px] border border-line bg-surface px-1.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-status-error/40 hover:bg-status-error/10 hover:text-status-error-ink disabled:opacity-50"
+              >
+                <X className="size-3" />
+                <span>{cancellingThis ? '取消中…' : '取消'}</span>
+              </button>
+            )}
+          </div>
+        )
+      })}
     </div>
   )
 }

@@ -402,6 +402,11 @@ export interface IsolationSettings {
   staggerMinMs: number
   /** Maximum anti-correlation stagger delay in ms (default 12000). */
   staggerMaxMs: number
+  /**
+   * Minutes to wait after the client window loses focus / is hidden before
+   * non-pinned warm views enter background idle (0 = immediately, default 10).
+   */
+  windowAwayIdleMinutes: number
   /** Block account launch when exit IP collides with direct IP or another proxy slot. */
   enforceExitIpCheck: boolean
   /** Automatically verify proxy health before loading `https://muse.ai`. */

@@ -23,6 +23,17 @@ import type { SessionHeaderGuardTarget, WindowOpenHandlerResult } from './oauthG
 
 export type RuntimeProviderKind = 'electron-isolated' | 'external-browser'
 
+export interface DownloadItemLike {
+  getFilename(): string
+  getTotalBytes(): number
+  getReceivedBytes(): number
+  getState(): string
+  getSavePath(): string
+  cancel?(): void
+  on(event: string, listener: (...args: unknown[]) => void): void
+  once(event: string, listener: (...args: unknown[]) => void): void
+}
+
 export interface SessionLike extends SessionHeaderGuardTarget {
   setProxy(config: {
     mode?: string
@@ -35,6 +46,11 @@ export interface SessionLike extends SessionHeaderGuardTarget {
   setPermissionRequestHandler?(
     handler: ((wc: unknown, permission: string, callback: (allow: boolean) => void) => void) | null
   ): void
+  on?(
+    event: 'will-download',
+    listener: (event: unknown, item: DownloadItemLike, webContents: unknown) => void
+  ): void
+  downloadURL?(url: string): void
 }
 
 export interface WebContentsLike {
@@ -91,6 +107,9 @@ export interface AccountRuntimeProvider {
   setSplitLayout(layout: SplitViewLayout): Promise<SplitViewLayout>
 
   reloadAccount(accountId: string): Promise<void>
+
+  /** Cancel an in-flight download (Electron download item or page-driven network transfer). */
+  cancelDownload(accountId: string, downloadId: string): Promise<boolean>
 
   navigateAccount(accountId: string, url: string): Promise<void>
 
