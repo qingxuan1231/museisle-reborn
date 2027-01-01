@@ -141,17 +141,37 @@ jobs:
           ls *.exe *.dmg *.AppImage *.deb 2>/dev/null | xargs sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Build release notes from app version metadata
+        id: notes
+        env:
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        run: |
+          node - <<'EOF'
+          const fs = require('fs')
+          const tag = (process.env.TAG_NAME || '').replace(/^v/, '')
+          const meta = fs.readFileSync('src/shared/appMeta.ts', 'utf8')
+          const block = meta.match(/APP_RELEASE_HIGHLIGHTS[^=]*=\s*\[([\s\S]*?)\n\]/)?.[1] || ''
+          const items = []
+          const re = /title:\s*'([^']+)',\s*\n?\s*detail:\s*\n?\s*'([^']+)'/g
+          let m
+          while ((m = re.exec(block))) items.push(`- ${m[1]}：${m[2]}`)
+          const body = `MuseIsle Reborn ${tag} — 更新说明\n\n${items.join('\n')}`
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `body<<EOF\n${body}\nEOF\n`)
+          EOF
+
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          RELEASE_BODY: ${{ steps.notes.outputs.body }}
         run: |
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             echo "Release $TAG_NAME already exists — uploading/updating assets..."
             gh release upload "$TAG_NAME" dist-release/* --clobber
+            gh release edit "$TAG_NAME" --notes "$RELEASE_BODY"
           else
             echo "Creating new Release $TAG_NAME..."
             gh release create "$TAG_NAME" dist-release/* \
               --title "MuseIsle Reborn $TAG_NAME" \
-              --generate-notes
+              --notes "$RELEASE_BODY"
           fi
