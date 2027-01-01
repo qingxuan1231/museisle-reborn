@@ -14,7 +14,7 @@
  */
 
 import { join } from 'node:path'
-import { session as electronSession, WebContentsView } from 'electron'
+import { session as electronSession, nativeTheme, WebContentsView } from 'electron'
 import type { AccountDownloadProgress, AccountDownloadState, IsolationAlertEvent } from '@shared/ipc'
 import {
   BLOCKING_PROXY_RULE,
@@ -159,6 +159,9 @@ interface PrepareAccountOptions {
 
 const RECOVERY_RETRY_BASE_MS = 3_000
 const RECOVERY_RETRY_MAX_MS = 30_000
+// Periodically re-fetch each bound port's real exit IP/country/latency so long-running accounts
+// don't stay on stale cached exit IPs (and recover automatically after upstream port/IP changes).
+const EGRESS_REFRESH_INTERVAL_MS = 120_000
 
 // Muse's React error boundary ("發生錯誤") can stay stuck after the network recovers because it
 // renders no retry control. Watch attached idle views for the exact boundary title and reload
@@ -219,12 +222,31 @@ const PAGE_ERROR_BOUNDARY_SCRIPT = `(function () {
   }
 })()`
 
+const PAGE_BLANK_SCRIPT = `(function () {
+  try {
+    if (!document.body) return true;
+    var text = String(document.body.innerText || '').replace(/\\s+/g, '');
+    if (text.length > 0) return false;
+    var media = document.body.querySelectorAll('img,video,canvas');
+    for (var i = 0; i < media.length; i++) {
+      var el = media[i];
+      var r = el.getBoundingClientRect();
+      if (r.width >= 24 && r.height >= 24) return false;
+    }
+    return true;
+  } catch (err) {
+    return false;
+  }
+})()`
+
 // Muse previews fetch the file into memory first, flipping their button to "下载中……", and
 // only hand a Blob to Electron's download pipeline at the very end. Poll the visible download
 // button read-only so the app's progress strip appears the moment the user clicks, not when the
 // save dialog opens. This never injects or persists any script inside the page.
 const PAGE_DOWNLOAD_WATCH_INTERVAL_MS = 650
 const PAGE_DOWNLOAD_LINGER_MS = 1_800
+const PREPARE_TIMEOUT_MS = 45_000
+const CONNECTING_WATCHDOG_MS = 35_000
 const PAGE_DOWNLOAD_WATCH_SCRIPT = `(function () {
   try {
     function isVisible(el) {
@@ -430,6 +452,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   private readonly preparing = new Map<string, Promise<AccountRuntimeSnapshot>>()
   private readonly recoveryRetries = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly recoveryAttempts = new Map<string, number>()
+  private readonly connectingWatchdogs = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly prewarmTimers = new Set<ReturnType<typeof setTimeout>>()
   private readonly refreshInFlight = new Map<string, Promise<NetworkAuditSnapshot>>()
   private disposed = false
@@ -438,8 +461,11 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   private awayIdleTimer: ReturnType<typeof setTimeout> | null = null
   private pageErrorWatchTimer: ReturnType<typeof setInterval> | null = null
   private pageDownloadWatchTimer: ReturnType<typeof setInterval> | null = null
+  private egressRefreshTimer: ReturnType<typeof setInterval> | null = null
+  private egressRefreshInFlight = false
   private pageDownloadScanInFlight = false
   private readonly pageErrorSeen = new Map<string, number>()
+  private readonly pageBlankSeen = new Map<string, number>()
   private readonly pageErrorRecoveryAttempts = new Map<string, number>()
   private readonly pageErrorCooldownUntil = new Map<string, number>()
   private readonly domReadyWaiters = new Map<string, Set<(ready: boolean) => void>>()
@@ -451,6 +477,11 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   }
   private currentBounds: { primary?: ViewBounds; secondary?: ViewBounds } = {}
   private attachedViews = new Set<string>()
+  /** Accounts whose native view is currently attached AND visible (not hidden for an overlay). */
+  private shownViews = new Set<string>()
+  /** Timestamp of the last hideAll call; guards ensureVisible against racing an overlay open. */
+  private lastHideAllAt = 0
+  private visibilityHealTimer: NodeJS.Timeout | undefined
   /** True while the renderer wants all native views hidden (non-Muse route or overlay open). */
   private viewsHidden = false
   private lastDirectExitIp?: string
@@ -471,6 +502,35 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     this.onViewNavigated = options.onViewNavigated
     this.onViewDestroyed = options.onViewDestroyed
     this.onDownloadProgress = options.onDownloadProgress
+    // Main-process safety net: periodically re-assert native view visibility/bounds for the
+    // active pane(s) while the Muse workspace is on screen, independent of renderer state.
+    this.visibilityHealTimer = setInterval(() => this.healVisibleViews(), 1500)
+    this.visibilityHealTimer.unref?.()
+  }
+
+  private healVisibleViews(): void {
+    if (this.disposed || this.viewsHidden) return
+    const win = this.hostWindow
+    if (!win || win.isDestroyed()) return
+    if (
+      this.hostWindowAway ||
+      win.isMinimized?.() === true ||
+      win.isVisible?.() === false
+    ) {
+      return
+    }
+    const primaryId = this.splitLayout.primaryAccountId
+    const secondaryId = this.splitLayout.enabled ? this.splitLayout.secondaryAccountId : null
+    const hasRenderableDesired = [primaryId, secondaryId].some((id) => {
+      if (!id) return false
+      const managed = this.views.get(id)
+      if (!managed || managed.view.webContents.isDestroyed() || managed.view.webContents.isCrashed?.() === true) {
+        return false
+      }
+      return this.states.get(id)?.liveState !== 'error'
+    })
+    if (!hasRenderableDesired) return
+    this.syncAttachedViews()
   }
 
   attachWindow(window: BrowserWindowLike | null): void {
@@ -481,9 +541,11 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     if (window) {
       this.startPageErrorWatch()
       this.startPageDownloadWatch()
+      this.startEgressRefreshWatch()
     } else {
       this.stopPageErrorWatch()
       this.stopPageDownloadWatch()
+      this.stopEgressRefreshWatch()
     }
     this.syncAttachedViews()
   }
@@ -526,6 +588,88 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     return snapshot
   }
 
+  /**
+   * Lightweight visibility self-heal used by the renderer while a pane is idle on screen.
+   * Re-shows the attached view, re-applies bounds and recovers a missing/destroyed view
+   * without re-running proxy verification or resetting a healthy page.
+   */
+  async ensureAccountVisible(
+    accountId: string,
+    bounds: ViewBounds,
+    slot: 'primary' | 'secondary' = 'primary'
+  ): Promise<void> {
+    if (this.disposed) return
+    // An overlay just opened; do not race it with a periodic ensure call from the renderer.
+    if (this.viewsHidden && Date.now() - this.lastHideAllAt < 300) return
+    const account = this.store.getAccount(accountId)
+    if (!account) return
+    this.viewsHidden = false
+    const targetBounds = slot === 'secondary' ? this.currentBounds.secondary : this.currentBounds.primary
+    const layoutMatches =
+      slot === 'secondary'
+        ? this.splitLayout.enabled && this.splitLayout.secondaryAccountId === accountId
+        : this.splitLayout.primaryAccountId === accountId
+    const existing = this.views.get(accountId)
+    let actualBounds: ViewBounds | undefined
+    try {
+      actualBounds = existing?.view.getBounds?.()
+    } catch {
+      actualBounds = undefined
+    }
+    const actualMatches = actualBounds
+      ? actualBounds.x === bounds.x &&
+        actualBounds.y === bounds.y &&
+        actualBounds.width === bounds.width &&
+        actualBounds.height === bounds.height
+      : Boolean(targetBounds) &&
+        targetBounds!.x === bounds.x &&
+        targetBounds!.y === bounds.y &&
+        targetBounds!.width === bounds.width &&
+        targetBounds!.height === bounds.height
+    if (
+      layoutMatches &&
+      actualMatches &&
+      existing &&
+      !existing.view.webContents.isDestroyed() &&
+      existing.view.webContents.isCrashed?.() !== true &&
+      this.attachedViews.has(accountId) &&
+      this.shownViews.has(accountId)
+    ) {
+      // Even if our bookkeeping says the view is shown, re-assert native visibility and repaint
+      // so an OS/occlusion-hidden or zero-sized child surface is restored instead of staying stuck
+      // behind the renderer's loading placeholder.
+      existing.view.setVisible?.(true)
+      existing.view.webContents.invalidate?.()
+      return
+    }
+    if (slot === 'secondary') {
+      this.splitLayout = {
+        enabled: true,
+        primaryAccountId:
+          this.splitLayout.primaryAccountId === accountId ? null : this.splitLayout.primaryAccountId,
+        secondaryAccountId: accountId
+      }
+      this.currentBounds = { ...this.currentBounds, secondary: bounds }
+    } else {
+      this.splitLayout = {
+        ...this.splitLayout,
+        primaryAccountId: accountId,
+        secondaryAccountId:
+          this.splitLayout.secondaryAccountId === accountId ? null : this.splitLayout.secondaryAccountId
+      }
+      this.currentBounds = { ...this.currentBounds, primary: bounds }
+    }
+    const managed = this.views.get(accountId)
+    if (
+      !managed ||
+      managed.view.webContents.isDestroyed() ||
+      managed.view.webContents.isCrashed?.() === true
+    ) {
+      await this.prepareAccountView(account, true, { skipFastPath: !managed })
+    }
+    this.syncAttachedViews()
+  }
+
   setBounds(bounds: { primary?: ViewBounds; secondary?: ViewBounds }): void {
     this.currentBounds = {
       primary: bounds.primary ?? this.currentBounds.primary,
@@ -542,7 +686,10 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
    */
   async hideAll(): Promise<void> {
     this.viewsHidden = true
-    this.detachAllFromWindow()
+    this.lastHideAllAt = Date.now()
+    // Keep native views attached and running (hiding only their visibility) so an overlay/modal
+    // never stalls or interferes with an in-flight load/reload. They resume instantly on close.
+    this.hideAllAttachedViews()
     this.emitRuntimeUpdated()
   }
 
@@ -578,7 +725,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     return { ...this.splitLayout }
   }
 
-  async reloadAccount(accountId: string): Promise<void> {
+  async reloadAccount(accountId: string, opts?: { skipBlankProbe?: boolean }): Promise<void> {
     const account = this.store.getAccount(accountId)
     if (!account) throw new Error(`Account not found: ${accountId}`)
 
@@ -592,6 +739,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       isQuarantined ||
       !managed ||
       managed.view.webContents.isDestroyed() ||
+      managed.view.webContents.isCrashed?.() === true ||
       !managed.proxyReady ||
       state.proxyStatus === 'blocked_fail_closed' ||
       state.proxyStatus === 'error' ||
@@ -606,11 +754,27 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       return
     }
 
+    // A blank renderer may ignore navigation; rebuild the native view on manual refresh.
+    if (!opts?.skipBlankProbe) {
+      const pageProbe = await this.evaluateInViewWithTimeout(
+        managed.view.webContents,
+        PAGE_BLANK_SCRIPT,
+        1_500
+      )
+      if (pageProbe === true) {
+        await this.recreateAccountView(accountId)
+        this.syncAttachedViews()
+        this.emitRuntimeUpdated()
+        return
+      }
+    }
+
     // Healthy warm view: explicitly navigate instead of relying on webContents.reload(),
     // which is silently dropped on Chromium error pages or when the site's beforeunload
     // handler vetoes the reload.
     state.liveState = 'connecting'
     state.lastError = undefined
+    this.armConnectingWatchdog(accountId)
     // Keep the native view attached during navigation (detaching stalls Chromium navigation);
     // the header shows the animated loading indicator.
     this.syncAttachedViews()
@@ -662,7 +826,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
    */
   async refreshAccountStatus(
     accountId: string,
-    opts?: { reloadIfBroken?: boolean }
+    opts?: { reloadIfBroken?: boolean; tolerateFailureOnHealthyView?: boolean }
   ): Promise<NetworkAuditSnapshot> {
     const account = this.store.getAccount(accountId)
     if (!account) throw new Error(`Account not found: ${accountId}`)
@@ -677,7 +841,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
 
   private async doRefreshAccountStatus(
     account: MuseAccount,
-    opts?: { reloadIfBroken?: boolean }
+    opts?: { reloadIfBroken?: boolean; tolerateFailureOnHealthyView?: boolean }
   ): Promise<NetworkAuditSnapshot> {
     const state = this.getOrCreateState(account.id, account)
     if (account.health === 'quarantined' || account.health === 'banned') {
@@ -726,6 +890,11 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       state.lastError = undefined
       state.proxyStatus = proxyUrl ? 'connected' : 'direct'
       if (state.liveState === 'blocked') state.liveState = 'offline'
+      const managed = this.views.get(account.id)
+      if (!managed && state.liveState === 'error') {
+        // No page is mounted; a successful live probe means the previous failure is stale.
+        state.liveState = 'offline'
+      }
 
       const prevFp = account.fingerprint
       const updatedAccount = await this.store
@@ -760,7 +929,6 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       }
       this.emitRuntimeUpdated()
 
-      const managed = this.views.get(account.id)
       if (
         opts?.reloadIfBroken !== false &&
         managed &&
@@ -775,6 +943,20 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
         verification.error ||
         verification.collision?.message ||
         'Proxy egress probe failed'
+      const managed = this.views.get(account.id)
+      const hasHealthyLoadedView = Boolean(
+        managed &&
+          !managed.view.webContents.isDestroyed() &&
+          managed.proxyReady &&
+          managed.loadedEntryUrl &&
+          state.liveState === 'idle'
+      )
+      // Periodic background probes must not tear down a healthy idle page on a transient probe
+      // failure: keep the existing view/state intact and let the next probe try again.
+      if (opts?.tolerateFailureOnHealthyView && hasHealthyLoadedView) {
+        state.checkedAt = Date.now()
+        return this.getNetworkAudit(account.id)
+      }
       state.lastError = message
       state.checkedAt = Date.now()
       state.proxyStatus = 'error'
@@ -938,6 +1120,17 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
    */
   async scanPageErrorsNow(): Promise<void> {
     if (this.disposed) return
+    // While the app window is in the background/minimized, Chromium may not paint attached
+    // WebContentsViews; capturePage then returns blank white and must NOT trigger reload loops.
+    const host = this.hostWindow
+    if (
+      this.hostWindowAway ||
+      host?.isMinimized?.() === true ||
+      host?.isVisible?.() === false ||
+      host?.isFocused?.() === false
+    ) {
+      return
+    }
     for (const accountId of Array.from(this.attachedViews)) {
       const managed = this.views.get(accountId)
       if (!managed || managed.view.webContents.isDestroyed()) continue
@@ -955,15 +1148,25 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
         continue
       }
 
-      const result = await this.evaluateInViewWithTimeout(
-        managed.view.webContents,
-        PAGE_ERROR_BOUNDARY_SCRIPT,
-        2_500
-      )
-      if (this.disposed) return
+      // Detect only Muse's explicit stuck error-boundary UI. Do NOT auto-recreate idle views
+      // based on blank DOM/paint probes: on Windows capturePage can return white for a healthy
+      // idle view, which caused spontaneous reload loops while the user was not interacting.
+      let unhealthyKind: 'error' | null = null
+      if (managed.view.webContents.isCrashed?.() !== true) {
+        const boundaryResult = await this.evaluateInViewWithTimeout(
+          managed.view.webContents,
+          PAGE_ERROR_BOUNDARY_SCRIPT,
+          2_500
+        )
+        if (this.disposed) return
+        if (boundaryResult === true) {
+          unhealthyKind = 'error'
+        }
+      }
 
-      if (result !== true) {
+      if (!unhealthyKind) {
         this.pageErrorSeen.delete(accountId)
+        this.pageBlankSeen.delete(accountId)
         this.pageErrorRecoveryAttempts.delete(accountId)
         this.pageErrorCooldownUntil.delete(accountId)
         continue
@@ -977,14 +1180,33 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       if (now < (this.pageErrorCooldownUntil.get(accountId) ?? 0)) continue
       const attempts = this.pageErrorRecoveryAttempts.get(accountId) ?? 0
       this.pageErrorSeen.set(accountId, 0)
+      this.pageBlankSeen.delete(accountId)
       this.pageErrorRecoveryAttempts.set(accountId, attempts + 1)
       const cooldown = Math.min(
         PAGE_ERROR_RELOAD_COOLDOWN_MS * (attempts + 1),
         PAGE_ERROR_MAX_RELOAD_COOLDOWN_MS
       )
       this.pageErrorCooldownUntil.set(accountId, now + cooldown)
-      void this.reloadAccount(accountId).catch(() => undefined)
+      void this.reloadAccount(accountId, { skipBlankProbe: true }).catch(() => undefined)
     }
+  }
+
+  private async recreateAccountView(
+    accountId: string,
+    opts?: { clearCache?: boolean }
+  ): Promise<void> {
+    const account = this.store.getAccount(accountId)
+    if (!account || account.health === 'quarantined' || account.health === 'banned') return
+    if (opts?.clearCache) {
+      const ses =
+        this.views.get(accountId)?.session ??
+        this.deps.fromPartition(getAccountPartition(accountId))
+      await ses?.clearCache?.().catch(() => undefined)
+    }
+    await this.destroyAccountView(accountId).catch(() => undefined)
+    const fresh = this.store.getAccount(accountId)
+    if (!fresh) return
+    await this.prepareAccountView(fresh, true, { forceReload: true, skipFastPath: true })
   }
 
   /**
@@ -1077,10 +1299,35 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     if (managed?.domDownload) managed.domDownload = undefined
   }
 
+  /** Resolve the effective app theme background used behind native Muse views while loading. */
+  private getNativeViewBackgroundColor(): string {
+    const mode = this.store.getSettings().theme
+    let isDark = mode === 'dark'
+    if (mode === 'system') {
+      try {
+        isDark = Boolean(nativeTheme && nativeTheme.shouldUseDarkColors)
+      } catch {
+        isDark = false
+      }
+    }
+    return isDark ? '#1e1e20' : '#ffffff'
+  }
+
+  /** Re-apply the themed background color to every mounted native view (initial + theme switches). */
+  handleAppThemeChanged(): void {
+    const color = this.getNativeViewBackgroundColor()
+    for (const managed of this.views.values()) {
+      if (!managed.view.webContents.isDestroyed()) {
+        managed.view.setBackgroundColor?.(color)
+      }
+    }
+  }
+
   /**
    * 客户端窗口离开/回到前台时触发的延迟闲置机制：
    * 离开窗口后未置顶的暖视图先保持活跃 `windowAwayIdleMinutes` 分钟（0 立即闲置），
-   * 到点后才进入 Chromium 后台闲置节流；回到窗口立即恢复，置顶常驻账号永不受影响。
+   * 到点后释放焦点模拟并派发 blur 让 Muse 进入闲置状态；始终保持网络与定时器不节流，
+   * 避免 WebSocket 心跳被挂起导致账号被判离线。回到窗口立即恢复，置顶常驻账号永不受影响。
    */
   handleHostWindowFocusChanged(focused: boolean): void {
     if (this.disposed) return
@@ -1089,6 +1336,11 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       this.cancelAwayIdleTimer()
       this.windowAwayIdleActive = false
       this.applyAllViewThrottlePolicies()
+      // Wake the compositor immediately after returning from background/minimize.
+      for (const accountId of this.attachedViews) {
+        this.views.get(accountId)?.view.webContents.invalidate?.()
+      }
+      this.syncAttachedViews()
       return
     }
 
@@ -1363,6 +1615,17 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
           }
           this.onAccountUpdated?.(updatedAccount)
         }
+        if (account.proxySlotId) {
+          await this.store
+            .updateProxySlot(account.proxySlotId, {
+              lastExitIp: verification.probe.exitIp,
+              lastCountry: verification.probe.country,
+              lastLatencyMs: verification.probe.latencyMs,
+              lastCheckedAt: verification.probe.checkedAt,
+              lastError: undefined
+            })
+            .catch(() => undefined)
+        }
       }
       if (
         state.liveState === 'blocked' ||
@@ -1391,7 +1654,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     return {
       accountId,
       liveState: state.liveState,
-      isAttached: this.attachedViews.has(accountId),
+      isAttached: !this.viewsHidden && this.attachedViews.has(accountId) && this.shownViews.has(accountId),
       isWarm: Boolean(managed && !managed.view.webContents.isDestroyed()),
       url: state.url,
       sessionTitle: state.sessionTitle,
@@ -1463,6 +1726,29 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     return managed.view.webContents
   }
 
+  /**
+   * Ensure an account has a live Muse WebContents so explicit actions such as “刷新同步头像”
+   * can work even when the account is not currently selected or its warm view was evicted.
+   */
+  async ensureAccountViewForAvatarSync(accountId: string): Promise<WebContentsLike | undefined> {
+    const account = this.store.getAccount(accountId)
+    if (!account || account.health === 'quarantined' || account.health === 'banned') return undefined
+    let managed = this.views.get(accountId)
+    if (managed && !managed.view.webContents.isDestroyed()) {
+      const currentUrl = managed.view.webContents.getURL()
+      if (isWebUrl(currentUrl) && !currentUrl.startsWith('chrome-error')) {
+        return managed.view.webContents
+      }
+      await this.reloadAccount(accountId).catch(() => undefined)
+      managed = this.views.get(accountId)
+      if (managed && !managed.view.webContents.isDestroyed()) return managed.view.webContents
+    }
+    await this.prepareAccountView(account, true).catch(() => undefined)
+    managed = this.views.get(accountId)
+    if (!managed || managed.view.webContents.isDestroyed()) return undefined
+    return managed.view.webContents
+  }
+
   updateLiveState(
     accountId: string,
     patch: {
@@ -1493,10 +1779,16 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    if (this.visibilityHealTimer) {
+      clearInterval(this.visibilityHealTimer)
+      this.visibilityHealTimer = undefined
+    }
     this.cancelAwayIdleTimer()
     this.stopPageErrorWatch()
     this.stopPageDownloadWatch()
+    this.stopEgressRefreshWatch()
     this.pageErrorSeen.clear()
+    this.pageBlankSeen.clear()
     this.pageErrorRecoveryAttempts.clear()
     this.pageErrorCooldownUntil.clear()
     for (const timer of this.prewarmTimers) {
@@ -1504,11 +1796,16 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     }
     this.prewarmTimers.clear()
     this.detachAllFromWindow()
+    this.shownViews.clear()
     for (const timer of this.recoveryRetries.values()) {
       clearTimeout(timer)
     }
     this.recoveryRetries.clear()
     this.recoveryAttempts.clear()
+    for (const timer of this.connectingWatchdogs.values()) {
+      clearTimeout(timer)
+    }
+    this.connectingWatchdogs.clear()
     const ids = Array.from(this.views.keys())
     for (const id of ids) {
       await this.destroyAccountView(id)
@@ -1528,11 +1825,88 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     const inflight = this.preparing.get(account.id)
     if (inflight) return inflight
 
-    const run = this.doPrepareAccountView(account, loadMuse, opts).finally(() => {
-      this.preparing.delete(account.id)
+    const raw = this.doPrepareAccountView(account, loadMuse, opts)
+    let run!: Promise<AccountRuntimeSnapshot>
+    run = new Promise<AccountRuntimeSnapshot>((resolve) => {
+      let settled = false
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        if (this.preparing.get(account.id) === run) {
+          this.preparing.delete(account.id)
+        }
+        this.handlePrepareFailure(account.id, new Error('页面准备超时，正在自动重试'))
+        resolve(this.getAccountRuntimeSnapshot(account.id))
+      }, PREPARE_TIMEOUT_MS)
+      timer.unref?.()
+      raw.then(
+        (result) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          resolve(result)
+        },
+        (err) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          if (this.preparing.get(account.id) === run) {
+            this.preparing.delete(account.id)
+          }
+          this.handlePrepareFailure(account.id, err)
+          resolve(this.getAccountRuntimeSnapshot(account.id))
+        }
+      )
     })
     this.preparing.set(account.id, run)
+    void run.finally(() => {
+      if (this.preparing.get(account.id) === run) {
+        this.preparing.delete(account.id)
+      }
+    })
     return run
+  }
+
+  /** Turn an unexpected preparation error or timeout into a visible error state + retry. */
+  private handlePrepareFailure(accountId: string, err: unknown): void {
+    const state = this.getOrCreateState(accountId)
+    if (state.liveState === 'blocked') return
+    const message = err instanceof Error ? err.message : String(err)
+    state.lastError = message.startsWith('页面') ? message : `页面准备失败：${message}`
+    state.liveState = 'error'
+    const managed = this.views.get(accountId)
+    if (managed) managed.loadedEntryUrl = false
+    this.clearConnectingWatchdog(accountId)
+    this.scheduleRecoveryRetry(accountId)
+    this.syncAttachedViews()
+    this.emitRuntimeUpdated()
+  }
+
+  private clearConnectingWatchdog(accountId: string): void {
+    const timer = this.connectingWatchdogs.get(accountId)
+    if (timer) {
+      clearTimeout(timer)
+      this.connectingWatchdogs.delete(accountId)
+    }
+  }
+
+  private armConnectingWatchdog(accountId: string): void {
+    this.clearConnectingWatchdog(accountId)
+    const timer = setTimeout(() => {
+      if (this.connectingWatchdogs.get(accountId) !== timer) return
+      this.connectingWatchdogs.delete(accountId)
+      const state = this.states.get(accountId)
+      if (!state || state.liveState !== 'connecting') return
+      state.lastError = '页面加载超时，正在自动重试'
+      state.liveState = 'error'
+      const managed = this.views.get(accountId)
+      if (managed) managed.loadedEntryUrl = false
+      this.scheduleRecoveryRetry(accountId)
+      this.syncAttachedViews()
+      this.emitRuntimeUpdated()
+    }, CONNECTING_WATCHDOG_MS)
+    timer.unref?.()
+    this.connectingWatchdogs.set(accountId, timer)
   }
 
   private async doPrepareAccountView(
@@ -1549,9 +1923,14 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     installSessionHeaderGuard(ses, account.fingerprint)
     this.wireSessionDownloadEvents(account.id, ses)
 
-    // Recreate view if missing, destroyed, or if preload injection policy changed (team <-> standalone).
+    // Recreate view if missing, destroyed/crashed, or if preload injection policy changed (team <-> standalone).
     let managed = this.views.get(account.id)
-    if (managed && (managed.view.webContents.isDestroyed() || managed.bridgeInjected !== wantBridge)) {
+    if (
+      managed &&
+      (managed.view.webContents.isDestroyed() ||
+        managed.view.webContents.isCrashed?.() === true ||
+        managed.bridgeInjected !== wantBridge)
+    ) {
       await this.destroyAccountView(account.id)
       managed = undefined
     }
@@ -1603,6 +1982,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
         // detached WebContentsView); the header loading indicator shows progress.
         state.liveState = 'connecting'
         state.lastError = undefined
+        this.armConnectingWatchdog(account.id)
       }
       this.syncAttachedViews()
       this.emitRuntimeUpdated()
@@ -1650,6 +2030,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     // Step 1: Lock partition into BLOCKING_PROXY_RULE until proxy + egress verification succeed.
     state.liveState = 'connecting'
     state.checkedAt = Date.now()
+    this.armConnectingWatchdog(account.id)
     this.syncAttachedViews()
     this.emitRuntimeUpdated()
     if (account.strictProxyOnly) {
@@ -1899,6 +2280,8 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       managed.lastActiveAt = Date.now()
     }
 
+    managed.view.setBackgroundColor?.(this.getNativeViewBackgroundColor())
+
     // Pinned accounts stay awake; non-pinned views only idle after the configured away delay.
     this.applyViewThrottlePolicy(account.id)
 
@@ -1962,6 +2345,30 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       evt?.preventDefault?.()
     })
 
+    // A crashed renderer leaves a blank white native view; rebuild it and retry automatically.
+    webContents.on('render-process-gone', (_event: unknown, details: unknown) => {
+      const current = this.views.get(accountId)
+      if (!current || current.view.webContents !== webContents) return
+      const reason =
+        details && typeof details === 'object' && 'reason' in details
+          ? String((details as { reason?: unknown }).reason ?? 'unknown')
+          : 'unknown'
+      const state = this.getOrCreateState(accountId)
+      if (state.liveState === 'blocked') return
+      this.clearConnectingWatchdog(accountId)
+      const message = `页面进程异常退出（${reason}），正在自动恢复`
+      void this.destroyAccountView(accountId)
+        .catch(() => undefined)
+        .then(() => {
+          const next = this.getOrCreateState(accountId)
+          if (next.liveState === 'blocked') return
+          next.lastError = message
+          next.liveState = 'error'
+          this.scheduleRecoveryRetry(accountId)
+          this.emitRuntimeUpdated()
+        })
+    })
+
     // Some pages never fire `did-finish-load` promptly (long-lived requests), so clear the
     // connecting state once the real document is parsed. Crucially this must inspect the live
     // document URL: `webContents.getURL()` can already report the *pending* URL while the initial
@@ -2020,6 +2427,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
         if (state.liveState === 'connecting' || state.liveState === 'error') {
           state.liveState = 'idle'
         }
+        this.clearConnectingWatchdog(accountId)
         this.markAccountLoadSucceeded(accountId)
         this.emitRuntimeUpdated()
       }
@@ -2048,6 +2456,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       ) => {
         // Ignore benign aborted navigations (-3) and non-main-frame resource/iframe errors.
         if (errorCode === -3 || isMainFrame === false) return
+        this.clearConnectingWatchdog(accountId)
         const state = this.getOrCreateState(accountId)
         state.lastError =
           typeof errorDescription === 'string' && errorDescription
@@ -2114,10 +2523,19 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       ok: ready,
       timedOut: !ready
     }))
-    const load = webContents
+    const load: Promise<{ ok: boolean; timedOut?: boolean; error?: unknown }> = webContents
       .loadURL(targetUrl)
       .then(() => ({ ok: true as const }))
-      .catch((error: unknown) => ({ ok: false as const, error }))
+      .catch((error: unknown) => {
+        const code = (error as { errno?: number } | null)?.errno
+        const message = error instanceof Error ? error.message : String(error)
+        // Redirects can reject the original loadURL with ERR_ABORTED while the DOM still commits;
+        // wait for dom-ready/timeout instead of leaving state stuck in connecting or reporting error.
+        if (code === -3 || message.includes('ERR_ABORTED')) {
+          return domReady.then((ready) => ({ ok: ready.ok, ...(ready.timedOut ? { timedOut: true } : {}) }))
+        }
+        return { ok: false as const, error }
+      })
     return await Promise.race([load, domReady])
   }
 
@@ -2130,6 +2548,7 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   }
 
   private markAccountLoadSucceeded(accountId: string): void {
+    this.clearConnectingWatchdog(accountId)
     const managed = this.views.get(accountId)
     if (managed) {
       managed.loadedEntryUrl = true
@@ -2253,6 +2672,20 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
         }
       }
       const initialFileName = safeText(() => item.getFilename()) || '未命名文件'
+      const initialUrl = safeText(() => item.getURL?.() || '')
+      const initialMime = safeText(() => item.getMimeType?.() || '')
+      const initialTotalBytes = this.safeDownloadBytes(item, 'total')
+      if (this.isPageAssetDownload(initialFileName, initialUrl, initialMime, initialTotalBytes)) {
+        // Muse occasionally lets its browser pipeline "download" tiny page assets (icons,
+        // stickers, fonts, styles, scripts) while rendering. Those are page resources, not
+        // user downloads: cancel them so they neither appear in the download tray nor get saved.
+        try {
+          item.cancel?.()
+        } catch {
+          // Ignore cancel errors on already-aborted items.
+        }
+        return
+      }
       // Muse often downloads the file into memory first (tracked via CDP below) and only then
       // hands a Blob to the browser download pipeline. Skip the duplicate completed entry.
       if (this.consumeRecentNetworkDownload(accountId, initialFileName)) return
@@ -2318,6 +2751,31 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       // Emit immediately so the filename and size appear before the first chunk lands.
       emit('progressing', true)
     })
+  }
+
+  /**
+   * Page resources (images/icons/stickers/fonts/css/js) must not surface as user downloads.
+   * Blob/data downloads are explicit in-page save actions and are never filtered here.
+   */
+  private isPageAssetDownload(
+    fileName: string,
+    url: string,
+    mimeType: string,
+    totalBytes: number
+  ): boolean {
+    if (/^(blob:|data:)/i.test(url)) return false
+    const lowerName = fileName.toLowerCase()
+    const urlPath = url.split(/[?#]/)[0]?.toLowerCase() ?? ''
+    const alwaysPageAsset = /\.(woff2?|ttf|otf|eot|css|m?js|map)$/i
+    const imageAsset = /\.(webp|png|jpe?g|gif|svg|ico|bmp|avif)$/i
+    if (alwaysPageAsset.test(lowerName) || alwaysPageAsset.test(urlPath)) return true
+    if (!imageAsset.test(lowerName) && !imageAsset.test(urlPath)) return false
+    const imageMime = /^image\//i.test(mimeType)
+    const staticMarker =
+      /(?:^|[/._-])(static|assets?|cdn|icons?|emoji|stickers?|media)(?:[/._-]|$)/i.test(urlPath)
+    if (staticMarker) return true
+    if (imageMime && totalBytes > 0 && totalBytes <= 64 * 1024) return true
+    return false
   }
 
   private safeDownloadBytes(item: DownloadItemLike, kind: 'received' | 'total'): number {
@@ -2808,6 +3266,63 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     return normalized
   }
 
+  private startEgressRefreshWatch(): void {
+    if (this.egressRefreshTimer || this.disposed) return
+    this.egressRefreshTimer = setInterval(() => {
+      void this.scanAccountEgressNow().catch(() => undefined)
+    }, EGRESS_REFRESH_INTERVAL_MS)
+    this.egressRefreshTimer.unref?.()
+  }
+
+  private stopEgressRefreshWatch(): void {
+    if (this.egressRefreshTimer) {
+      clearInterval(this.egressRefreshTimer)
+      this.egressRefreshTimer = null
+    }
+  }
+
+  /**
+   * Periodically re-probe every proxy-bound account's live exit IP/country/latency.
+   * Probes run per proxy slot in parallel, serialized within a shared slot, and busy accounts are
+   * skipped so background refreshes never interrupt an in-flight Muse task.
+   */
+  async scanAccountEgressNow(): Promise<void> {
+    if (this.disposed || this.egressRefreshInFlight) return
+    // While the user is away and views are in delayed idle, do not touch their network/state;
+    // resume background refreshes immediately when the window returns.
+    if (this.windowAwayIdleActive) return
+    this.egressRefreshInFlight = true
+    try {
+      const accounts = this.store.listAccounts().filter((account) => {
+        if (account.health === 'quarantined' || account.health === 'banned') return false
+        if (!account.proxySlotId) return false
+        const state = this.states.get(account.id)
+        if (!state) return true
+        if (state.activeTaskId || state.queuedCount > 0) return false
+        return state.liveState !== 'streaming' && state.liveState !== 'waiting_approval'
+      })
+      const chains = new Map<string, Promise<void>>()
+      for (const account of accounts) {
+        const key = account.proxySlotId ?? account.id
+        const previous = chains.get(key) ?? Promise.resolve()
+        chains.set(
+          key,
+          previous
+            .then(async () => {
+              if (this.disposed) return
+              await this.refreshAccountStatus(account.id, {
+                tolerateFailureOnHealthyView: true
+              }).catch(() => undefined)
+            })
+            .catch(() => undefined)
+        )
+      }
+      await Promise.all(chains.values())
+    } finally {
+      this.egressRefreshInFlight = false
+    }
+  }
+
   private startPageErrorWatch(): void {
     if (this.pageErrorWatchTimer || this.disposed) return
     this.pageErrorWatchTimer = setInterval(() => {
@@ -2877,34 +3392,30 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     return Math.round(Math.max(0, Math.min(1440, minutes)) * 60_000)
   }
 
-  /** Chromium's `backgroundThrottling` flag: true means the hidden view may idle/throttle. */
-  private shouldThrottleWarmView(accountId: string): boolean {
+  /** Whether the view should emulate focus (pinned always; unpinned until away idle starts). */
+  private shouldKeepViewFocused(accountId: string): boolean {
     const account = this.store.getAccount(accountId)
-    if (!account) return this.windowAwayIdleActive
-    if (account.pinned) return false
-    return this.windowAwayIdleActive
+    if (!account) return !this.windowAwayIdleActive
+    if (account.pinned) return true
+    return !this.windowAwayIdleActive
   }
 
   private applyViewThrottlePolicy(accountId: string): void {
     const managed = this.views.get(accountId)
     if (!managed || managed.view.webContents.isDestroyed()) return
-    // Do not apply background throttling or CDP focus emulation before the first real page load:
-    // on a fresh WebContentsView (about:blank), throttling/focus CDP state before navigation can
-    // break the initial network request (ERR_CONNECTION_CLOSED). Apply the policy once a page
-    // has committed.
+    // Do not apply CDP focus emulation before the first real page load: on a fresh
+    // WebContentsView (about:blank) focus CDP state before navigation can break the initial
+    // network request (ERR_CONNECTION_CLOSED). Apply the policy once a page has committed.
     if (!managed.loadedEntryUrl) {
       managed.view.webContents.setBackgroundThrottling?.(false)
       managed.focusEmulationActive = undefined
       return
     }
-    const throttle = this.shouldThrottleWarmView(accountId)
-    managed.view.webContents.setBackgroundThrottling?.(throttle)
-    // Chromium's backgroundThrottling alone does not stop a blurred page from noticing focus
-    // loss (Muse flips presence to idle on blur). Keep focus emulated while the view should stay
-    // awake during the away grace period / pinned keep-alive, and release it when idle begins.
-    // The loaded page also needs a matching focus/blur event because toggling emulation alone
-    // does not notify page listeners.
-    const wantFocusEmulation = !throttle
+    // Never enable Chromium backgroundThrottling on Muse views: throttling suspends page timers
+    // and the WebSocket heartbeat, so Muse marks the account offline instead of idle. Keep the
+    // page unthrottled and only release focus emulation + dispatch blur to enter idle presence.
+    managed.view.webContents.setBackgroundThrottling?.(false)
+    const wantFocusEmulation = this.shouldKeepViewFocused(accountId)
     if (managed.focusEmulationActive === wantFocusEmulation) return
     managed.focusEmulationActive = wantFocusEmulation
     const host = {
@@ -2965,22 +3476,25 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
   }
 
   private async evictWarmPoolIfNeeded(): Promise<void> {
-    const maxWarm = Math.max(1, this.store.getSettings().isolation.warmPoolSize)
-    if (this.views.size <= maxWarm) return
+    // Pinned accounts are permanent keep-alive residents and never consume the warm-pool
+    // capacity; the configured limit applies to non-pinned warm views only.
+    const maxUnpinnedWarm = Math.max(1, this.store.getSettings().isolation.warmPoolSize)
 
     const candidates: ManagedAccountView[] = []
+    let unpinnedWarmCount = 0
     for (const managed of this.views.values()) {
-      if (this.attachedViews.has(managed.accountId)) continue
       const account = this.store.getAccount(managed.accountId)
       if (account?.pinned) continue
+      unpinnedWarmCount += 1
+      if (this.attachedViews.has(managed.accountId)) continue
       const state = this.states.get(managed.accountId)
       if (state?.activeTaskId || state?.liveState === 'streaming') continue
       candidates.push(managed)
     }
 
+    let excess = unpinnedWarmCount - maxUnpinnedWarm
+    if (excess <= 0) return
     candidates.sort((a, b) => a.lastActiveAt - b.lastActiveAt)
-
-    let excess = this.views.size - maxWarm
     for (const victim of candidates) {
       if (excess <= 0) break
       await this.destroyAccountView(victim.accountId)
@@ -2988,13 +3502,21 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     }
   }
 
+  private hideAllAttachedViews(): void {
+    for (const accountId of this.attachedViews) {
+      this.views.get(accountId)?.view.setVisible?.(false)
+      this.shownViews.delete(accountId)
+    }
+  }
+
   private syncAttachedViews(): void {
     const win = this.hostWindow
     if (!win || win.isDestroyed()) return
 
-    // Renderer hid all native views (other route / modal open): never re-attach in the background.
+    // Renderer hid all native views (other route / modal open): hide only (keep attached/running)
+    // so background loading/reload is not paused; never show them while suppressed.
     if (this.viewsHidden) {
-      this.detachAllFromWindow()
+      this.hideAllAttachedViews()
       return
     }
 
@@ -3039,12 +3561,14 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
       if (!this.attachedViews.has(targetId)) {
         try {
           win.contentView.addChildView(managed.view)
-          managed.view.setVisible?.(true)
           this.attachedViews.add(targetId)
         } catch {
           // Ignore addChildView errors if host window is closing.
         }
       }
+      managed.view.setVisible?.(true)
+      this.shownViews.add(targetId)
+      managed.view.webContents.invalidate?.()
     }
 
     this.applyCurrentBounds()
@@ -3057,16 +3581,19 @@ export class ElectronIsolatedRuntime implements AccountRuntimeProvider {
     if (primaryId && this.attachedViews.has(primaryId) && this.currentBounds.primary) {
       const primary = this.views.get(primaryId)
       primary?.view.setBounds(this.currentBounds.primary)
+      primary?.view.webContents.invalidate?.()
     }
     if (secondaryId && this.attachedViews.has(secondaryId) && this.currentBounds.secondary) {
       const secondary = this.views.get(secondaryId)
       secondary?.view.setBounds(this.currentBounds.secondary)
+      secondary?.view.webContents.invalidate?.()
     }
   }
 
   private detachViewFromWindow(accountId: string, view: WebContentsViewLike): void {
     if (!this.attachedViews.has(accountId)) return
     this.attachedViews.delete(accountId)
+    this.shownViews.delete(accountId)
     const win = this.hostWindow
     if (!win || win.isDestroyed()) return
     try {

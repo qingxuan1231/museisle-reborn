@@ -14,17 +14,17 @@ import {
 } from '@shared/appMeta'
 
 describe('appMeta About info', () => {
-  it('names this build 0.2.1 and points the update link at our project path', () => {
-    expect(APP_VERSION_LABEL).toBe('0.2.1')
+  it('names this build 0.2.2 and points the update link at our project path', () => {
+    expect(APP_VERSION_LABEL).toBe('0.2.2')
     expect(APP_REPO_URL).toBe('https://github.com/qingxuan1231/museisle-reborn')
     expect(APP_RELEASES_URL).toBe('https://github.com/qingxuan1231/museisle-reborn/releases')
     expect(APP_UPSTREAM_URL).toBe('https://github.com/Yu-jq/museisle')
   })
 
   it('exposes a direct download link for the latest release installer asset', () => {
-    expect(APP_SETUP_ASSET_NAME).toBe('MuseIsle-Reborn-Setup-0.2.1-x64.exe')
+    expect(APP_SETUP_ASSET_NAME).toBe('MuseIsle-Reborn-Setup-0.2.2-x64.exe')
     expect(APP_DOWNLOAD_URL).toBe(
-      'https://github.com/qingxuan1231/museisle-reborn/releases/latest/download/MuseIsle-Reborn-Setup-0.2.1-x64.exe'
+      'https://github.com/qingxuan1231/museisle-reborn/releases/latest/download/MuseIsle-Reborn-Setup-0.2.2-x64.exe'
     )
     expect(isAllowedExternalUrl(APP_DOWNLOAD_URL)).toBe(true)
   })

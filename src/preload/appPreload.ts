@@ -45,6 +45,10 @@ const api: MuseIsleApi = {
     updateInstall: (filePath) => ipcRenderer.invoke(IPC_CHANNELS.app.updateInstall, filePath),
     updateCancel: () => ipcRenderer.invoke(IPC_CHANNELS.app.updateCancel)
   },
+  ui: {
+    tooltipShow: (payload) => ipcRenderer.send(IPC_CHANNELS.ui.tooltipShow, payload),
+    tooltipHide: () => ipcRenderer.send(IPC_CHANNELS.ui.tooltipHide)
+  },
   accounts: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.accounts.list),
     create: (input) => ipcRenderer.invoke(IPC_CHANNELS.accounts.create, input),
@@ -90,7 +94,17 @@ const api: MuseIsleApi = {
     openDevTools: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.views.openDevTools, accountId),
     navigate: (accountId, url) => ipcRenderer.invoke(IPC_CHANNELS.views.navigate, accountId, url),
     destroy: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.views.destroy, accountId),
-    getRuntimeStatus: () => ipcRenderer.invoke(IPC_CHANNELS.views.getRuntimeStatus)
+    getRuntimeStatus: () => ipcRenderer.invoke(IPC_CHANNELS.views.getRuntimeStatus),
+    setTranslation: (accountId, enabled) =>
+      ipcRenderer.invoke(IPC_CHANNELS.views.setTranslation, accountId, enabled),
+    getTranslationStates: () => ipcRenderer.invoke(IPC_CHANNELS.views.getTranslationStates),
+    ensureVisible: (accountId, bounds, slot) =>
+      ipcRenderer.invoke(IPC_CHANNELS.views.ensureVisible, accountId, bounds, slot)
+  },
+  translation: {
+    getConfig: () => ipcRenderer.invoke(IPC_CHANNELS.translation.getConfig),
+    updateConfig: (patch) => ipcRenderer.invoke(IPC_CHANNELS.translation.updateConfig, patch),
+    test: () => ipcRenderer.invoke(IPC_CHANNELS.translation.test)
   },
   orchestrator: {
     getConfig: () => ipcRenderer.invoke(IPC_CHANNELS.orchestrator.getConfig),

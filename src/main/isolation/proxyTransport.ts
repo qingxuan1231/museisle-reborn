@@ -284,6 +284,40 @@ export async function closeProxyDispatchers(): Promise<void> {
   ])
 }
 
+/**
+ * Drop cached keep-alive dispatcher(s) for one proxy URL so the next probe dials a fresh
+ * connection through the local port and reads the port's current exit IP (not a stale pooled one).
+ */
+export async function closeProxyDispatchersFor(raw: string): Promise<void> {
+  let normalized: string
+  try {
+    const url = normalizeProxyUrl(raw)
+    if (!url) return
+    normalized = url
+  } catch {
+    return
+  }
+  const matched: ProxyDispatcher[] = []
+  for (const [key, entry] of [...dispatchers.entries()]) {
+    try {
+      const parsed = JSON.parse(key) as unknown
+      if (Array.isArray(parsed) && parsed[0] === normalized) {
+        dispatchers.delete(key)
+        matched.push(entry)
+      }
+    } catch {
+      // Ignore malformed cache keys.
+    }
+  }
+  await Promise.allSettled(
+    matched.map(async ({ dispatcher, sockets }) => {
+      const destroyed = dispatcher.destroy()
+      const socketClosures = [...sockets].map(closeProxySocket)
+      await Promise.all([destroyed, ...socketClosures])
+    })
+  )
+}
+
 function systemAwareFetch(input: string, init?: RequestInit): Promise<Response> {
   try {
     if (

@@ -7,6 +7,7 @@ import type { UpdateDownloadProgress } from '@shared/ipc'
 import { APP_DOWNLOAD_URL, APP_SETUP_ASSET_NAME } from '@shared/appMeta'
 import {
   AppUpdateService,
+  compareVersionTags,
   isAllowedUpdateDownloadUrl,
   normalizeVersionTag,
   parseLatestTagFromAtom,
@@ -115,6 +116,13 @@ describe('updateService', () => {
     expect(isAllowedUpdateDownloadUrl('file:///C:/Windows/System32/cmd.exe')).toBe(false)
     expect(isAllowedUpdateDownloadUrl('')).toBe(false)
     expect(normalizeVersionTag('v0.1.0-FIX.1')).toBe('0.1.0-fix.1')
+    expect(compareVersionTags('0.2.2', '0.2.1')).toBe(1)
+    expect(compareVersionTags('v0.2.1', '0.2.2')).toBe(-1)
+    expect(compareVersionTags('v0.2.2', '0.2.2')).toBe(0)
+    expect(compareVersionTags('0.1.0-fix.1', '0.1.0')).toBe(1)
+    expect(compareVersionTags('0.1.0-fix.2', '0.1.0-fix.1')).toBe(1)
+    expect(compareVersionTags('0.1.0-fix.10', '0.1.0-fix.2')).toBe(1)
+    expect(compareVersionTags('0.1.0-fix.2', '0.2.0')).toBe(-1)
     expect(
       parseLatestTagFromAtom(
         '<feed><entry><link rel="alternate" href="https://github.com/qingxuan1231/museisle-reborn/releases/tag/v0.2.0"/></entry></feed>'
@@ -146,7 +154,14 @@ describe('updateService', () => {
 
     const upToDate = await create(fetcher, { currentVersion: '0.1.0-fix.1' }).service.check()
     expect(upToDate.status).toBe('up_to_date')
+    expect(upToDate.localNewer).toBe(false)
     expect(upToDate.assetName).toBe('MuseIsle-Setup-0.1.0-fix.1-x64.exe')
+
+    const localNewer = await create(fetcher, { currentVersion: '0.2.2' }).service.check()
+    expect(localNewer.status).toBe('up_to_date')
+    expect(localNewer.localNewer).toBe(true)
+    expect(localNewer.latestVersion).toBe('0.1.0-fix.1')
+    expect(localNewer.message).toBe('当前为最新版本')
   })
 
   it('picks the renamed MuseIsle-Reborn-Setup installer asset', async () => {

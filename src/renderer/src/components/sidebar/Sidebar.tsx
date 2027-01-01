@@ -31,6 +31,7 @@ import type { AccountRuntimeSnapshot, MuseAccount, ProxySlot } from '@shared/typ
 import { MuseAvatar, MuseIsleLogo } from '@/components/common/BrandIcons'
 import { cn } from '@/lib/cn'
 import { getMuseIsleApi } from '@/lib/ipcClient'
+import { translate, type MessageKey } from '@/lib/i18n'
 import {
   computeMenuPosition,
   formatProxyBadge,
@@ -68,6 +69,7 @@ function AccountCard({
   const setSecondaryAccount = useAppStore((s) => s.setSecondaryAccount)
   const acquireOverlayLock = useAppStore((s) => s.acquireOverlayLock)
   const pushToast = useAppStore((s) => s.pushToast)
+  const locale = useAppStore((s) => s.settings.locale)
 
   const [menuOpen, setMenuOpen] = useState(false)
   const [menuAnchor, setMenuAnchor] = useState<
@@ -174,7 +176,7 @@ function AccountCard({
     }
   }, [menuOpen])
 
-  const liveMeta = getLiveStateMeta(runtime?.liveState, account.health)
+  const liveMeta = getLiveStateMeta(runtime?.liveState, account.health, locale)
   const proxyBadge = formatProxyBadge(account, proxySlot, runtime)
   const isStandalone = account.visibility === 'standalone'
   const compactRegion = proxyBadge.countryCode?.toUpperCase() || '—'
@@ -235,7 +237,9 @@ function AccountCard({
         pushToast({
           tone: 'warning',
           title: `未检测到 Muse 头像 · ${account.name}`,
-          detail: '请先打开该账号视图并登录 Muse（右侧形象加载完成后会自动同步）'
+          detail: res.reason
+            ? `请确认该账号已登录 Muse 且页面加载完成（${res.reason}）`
+            : '请先打开该账号视图并登录 Muse（右侧形象加载完成后会自动同步）'
         })
       }
     } catch (err) {
@@ -716,6 +720,8 @@ export const SIDEBAR_COLLAPSED_STORAGE_KEY = 'museisle.sidebarCollapsed.v1'
 export const SIDEBAR_COLLAPSED_EVENT = 'museisle:sidebar-collapsed'
 
 export function Sidebar() {
+  const locale = useAppStore((s) => s.settings.locale)
+  const tr = (key: MessageKey): string => translate(locale, key)
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === '1'
@@ -788,8 +794,8 @@ export function Sidebar() {
           <button
             type="button"
             onClick={() => setSidebarCollapsed(false)}
-            title="展开侧边栏"
-            aria-label="展开侧边栏"
+            title={tr('sidebarExpand')}
+            aria-label={tr('sidebarExpand')}
             className="no-drag press-icon grid size-9 place-items-center rounded-[8px] text-ink-secondary hover:bg-hover hover:text-ink"
           >
             <PanelLeftOpen className="size-[17px]" />
@@ -807,8 +813,8 @@ export function Sidebar() {
               <button
                 type="button"
                 onClick={() => openCreateAccountModal('team')}
-                title="新建 Muse 账号"
-                aria-label="新建 Muse 账号"
+                title={tr('newAccount')}
+                aria-label={tr('newAccount')}
                 className="press-icon grid size-7 place-items-center rounded-[7px] text-ink-secondary hover:bg-hover hover:text-ink"
               >
                 <Plus className="size-4" />
@@ -816,8 +822,8 @@ export function Sidebar() {
               <button
                 type="button"
                 onClick={() => setSidebarCollapsed(true)}
-                title="收起侧边栏"
-                aria-label="收起侧边栏"
+                title={tr('sidebarCollapse')}
+                aria-label={tr('sidebarCollapse')}
                 className="press-icon grid size-7 place-items-center rounded-[7px] text-ink-secondary hover:bg-hover hover:text-ink"
               >
                 <PanelLeftClose className="size-4" />
@@ -833,8 +839,8 @@ export function Sidebar() {
           <button
             type="button"
             onClick={() => openCommandPalette()}
-            title="快捷搜索与切换 (Ctrl+K)"
-            aria-label="快捷搜索与切换 (Ctrl+K)"
+            title={tr('quickSearch')}
+            aria-label={tr('quickSearch')}
             className="press-icon grid size-10 place-items-center rounded-[10px] text-ink-muted hover:bg-hover hover:text-ink"
           >
             <Search className="size-4" />
@@ -845,11 +851,11 @@ export function Sidebar() {
           <button
             type="button"
             onClick={() => openCommandPalette()}
-            title="快捷搜索与切换 (Ctrl+K)"
+            title={tr('quickSearch')}
             className="press flex h-[30px] w-full items-center gap-2 rounded-[8px] border border-line bg-surface/75 px-2.5 text-[12px] text-ink-muted transition-colors hover:border-line-strong hover:bg-surface hover:text-ink-secondary dark:bg-sunken/80 dark:hover:bg-surface"
           >
             <Search className="size-3.5 shrink-0 text-ink-muted" />
-            <span className="min-w-0 flex-1 truncate text-left">搜索账号或命令…</span>
+            <span className="min-w-0 flex-1 truncate text-left">{tr('quickSearch')}</span>
             <span className="shrink-0 rounded-[5px] border border-line bg-surface px-1.5 py-0.5 font-sans text-[10px] font-medium leading-none text-ink-muted shadow-hairline">
               Ctrl K
             </span>
@@ -865,8 +871,8 @@ export function Sidebar() {
             type="button"
             onClick={() => setActiveRoute('orchestrator')}
             aria-current={activeRoute === 'orchestrator' ? 'page' : undefined}
-            title={sidebarCollapsed ? '协调者' : undefined}
-            aria-label={sidebarCollapsed ? '协调者' : undefined}
+            title={sidebarCollapsed ? tr('navOrchestrator') : undefined}
+            aria-label={sidebarCollapsed ? tr('navOrchestrator') : undefined}
             className={cn(
               'press flex h-8 w-full items-center rounded-[8px] text-left text-[13px] transition-all',
               sidebarCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5',
@@ -881,15 +887,15 @@ export function Sidebar() {
                 activeRoute === 'orchestrator' ? 'text-ink' : 'text-ink-muted'
               )}
             />
-            {!sidebarCollapsed && <span className="min-w-0 flex-1 truncate">协调者</span>}
+            {!sidebarCollapsed && <span className="min-w-0 flex-1 truncate">{tr('navOrchestrator')}</span>}
           </button>
 
           <button
             type="button"
             onClick={() => setActiveRoute('rooms')}
             aria-current={activeRoute === 'rooms' ? 'page' : undefined}
-            title={sidebarCollapsed ? '协作群聊' : undefined}
-            aria-label={sidebarCollapsed ? '协作群聊' : undefined}
+            title={sidebarCollapsed ? tr('navRooms') : undefined}
+            aria-label={sidebarCollapsed ? tr('navRooms') : undefined}
             className={cn(
               'press relative flex h-8 w-full items-center rounded-[8px] text-left text-[13px] transition-all',
               sidebarCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5',
@@ -906,7 +912,7 @@ export function Sidebar() {
             />
             {!sidebarCollapsed && (
               <>
-                <span className="min-w-0 flex-1 truncate">协作群聊</span>
+                <span className="min-w-0 flex-1 truncate">{tr('navRooms')}</span>
                 {rooms.length > 0 && (
                   <span className="text-[11px] font-medium text-ink-muted tabular-nums">
                     {rooms.length}
@@ -923,8 +929,8 @@ export function Sidebar() {
             type="button"
             onClick={() => setActiveRoute('memory')}
             aria-current={activeRoute === 'memory' ? 'page' : undefined}
-            title={sidebarCollapsed ? '记忆与日记' : undefined}
-            aria-label={sidebarCollapsed ? '记忆与日记' : undefined}
+            title={sidebarCollapsed ? tr('navMemory') : undefined}
+            aria-label={sidebarCollapsed ? tr('navMemory') : undefined}
             className={cn(
               'press flex h-8 w-full items-center rounded-[8px] text-left text-[13px] transition-all',
               sidebarCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5',
@@ -939,7 +945,7 @@ export function Sidebar() {
                 activeRoute === 'memory' ? 'text-ink' : 'text-ink-muted'
               )}
             />
-            {!sidebarCollapsed && <span className="min-w-0 flex-1 truncate">记忆与日记</span>}
+            {!sidebarCollapsed && <span className="min-w-0 flex-1 truncate">{tr('navMemory')}</span>}
           </button>
         </nav>
 
@@ -953,8 +959,8 @@ export function Sidebar() {
               </div>
               <button
                 type="button"
-                title="添加协作 Muse 账号"
-                aria-label="添加协作 Muse 账号"
+                title={tr('addTeamAccount')}
+                aria-label={tr('addTeamAccount')}
                 onClick={() => openCreateAccountModal('team')}
                 className="press-icon grid size-5 place-items-center rounded-[5px] text-ink-muted hover:bg-hover hover:text-ink"
               >
@@ -971,7 +977,7 @@ export function Sidebar() {
                 className="press mx-1 my-1 flex w-[calc(100%-8px)] flex-col items-center justify-center gap-1 rounded-[10px] border border-dashed border-line-strong bg-surface/60 px-3 py-3.5 text-center transition-colors hover:border-ink-muted hover:bg-surface"
               >
                 <Plus className="size-4 text-ink-secondary" />
-                <span className="text-[12px] font-medium text-ink">添加协作 Muse 账号</span>
+                <span className="text-[12px] font-medium text-ink">{tr('addTeamAccount')}</span>
                 <span className="text-[10.5px] text-ink-muted">独立代理隔离 · 支持协调者与群聊</span>
               </button>
             ) : (
@@ -1040,8 +1046,8 @@ export function Sidebar() {
                 </button>
                 <button
                   type="button"
-                  title="新建独立不可见账号"
-                  aria-label="新建独立不可见账号"
+                  title={tr('addStandaloneAccount')}
+                  aria-label={tr('addStandaloneAccount')}
                   onClick={() => openCreateAccountModal('standalone')}
                   className="press-icon grid size-5 place-items-center rounded-[5px] text-ink-muted hover:bg-hover hover:text-ink"
                 >
@@ -1145,7 +1151,7 @@ export function Sidebar() {
           <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-ink-muted">
             <span
               className="inline-flex items-center gap-1.5 truncate px-1"
-              title="当前隔离运行的账号数"
+              title={tr('isolatedCount')}
             >
               <span
                 className={cn(
@@ -1161,7 +1167,7 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() => openSettings('proxies')}
-              title="查看代理池健康状态"
+              title={tr('proxyHealth')}
               className="truncate rounded-[6px] px-1.5 py-0.5 text-ink-muted tabular-nums transition-colors hover:bg-hover hover:text-ink"
             >
               代理 {healthyProxyCount}/{totalProxyCount}
@@ -1200,8 +1206,8 @@ export function Sidebar() {
 
         <button
           type="button"
-          title="全局设置"
-          aria-label="打开全局设置"
+          title={tr('globalSettings')}
+          aria-label={tr('globalSettings')}
           onClick={() => openSettings()}
           className={cn(
             'press-icon grid size-7 shrink-0 place-items-center rounded-[7px] transition-colors',

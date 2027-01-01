@@ -150,6 +150,7 @@ interface CreatedViewRecord {
   loadedUrls: string[]
   webrtcPolicies: string[]
   backgroundThrottling: boolean[]
+  backgroundColors: string[]
   closed: boolean
   cdp: MockCdpDebugger
   emit: (event: string, ...args: unknown[]) => void
@@ -174,6 +175,7 @@ function createMockHarness() {
     const loadedUrls: string[] = []
     const webrtcPolicies: string[] = []
     const backgroundThrottling: boolean[] = []
+    const backgroundColors: string[] = []
     const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
     const cdp = createMockDebugger()
     let destroyed = false
@@ -226,7 +228,10 @@ function createMockHarness() {
     const view: WebContentsViewLike = {
       webContents: wc,
       setBounds: () => undefined,
-      setVisible: () => undefined
+      setVisible: () => undefined,
+      setBackgroundColor: (color: string) => {
+        backgroundColors.push(color)
+      }
     }
 
     const record: CreatedViewRecord = {
@@ -235,6 +240,7 @@ function createMockHarness() {
       loadedUrls,
       webrtcPolicies,
       backgroundThrottling,
+      backgroundColors,
       closed: false,
       cdp,
       emit
@@ -1007,7 +1013,7 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
 
   it('respects warmPoolSize, protects pinned accounts, quarantines & purges cleanly', async () => {
     const store = makeStore()
-    await store.updateSettings({ isolation: { warmPoolSize: 2 } as never })
+    await store.updateSettings({ isolation: { warmPoolSize: 1 } as never })
     const harness = createMockHarness()
     const bridgeManager = new LocalProxyBridgeManager()
     vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45556')
@@ -1038,7 +1044,7 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     await runtime.activateAccount(a2.id, { x: 0, y: 0, width: 800, height: 600 })
     await runtime.activateAccount(a3.id, { x: 0, y: 0, width: 800, height: 600 })
 
-    // Pool size is 2: pinned `a1` + active `a3` survive; unpinned inactive `a2` is evicted.
+    // Unpinned capacity is 1: pinned `a1` is exempt + active `a3` stays; inactive unpinned `a2` is evicted.
     expect(runtime.getAccountRuntimeSnapshot(a1.id).isWarm).toBe(true)
     expect(runtime.getAccountRuntimeSnapshot(a2.id).isWarm).toBe(false)
     expect(runtime.getAccountRuntimeSnapshot(a3.id).isWarm).toBe(true)
@@ -1055,6 +1061,52 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     expect(ses3.clearedStorage).toBe(true)
     expect(ses3.clearedCache).toBe(true)
     expect(runtime.getAccountRuntimeSnapshot(a3.id).isWarm).toBe(false)
+
+    await runtime.dispose()
+  })
+
+  it('does not evict recently opened unpinned accounts when pinned accounts are present', async () => {
+    const store = makeStore()
+    await store.updateSettings({ isolation: { warmPoolSize: 4 } as never })
+    const harness = createMockHarness()
+    const bridgeManager = new LocalProxyBridgeManager()
+    vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45559')
+    vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
+
+    const pinnedA = await store.createAccount({ name: 'Pinned A', pinned: true, strictProxyOnly: false })
+    const pinnedB = await store.createAccount({ name: 'Pinned B', pinned: true, strictProxyOnly: false })
+    const u1 = await store.createAccount({ name: 'U1', strictProxyOnly: false })
+    const u2 = await store.createAccount({ name: 'U2', strictProxyOnly: false })
+    const u3 = await store.createAccount({ name: 'U3', strictProxyOnly: false })
+    const u4 = await store.createAccount({ name: 'U4', strictProxyOnly: false })
+
+    const runtime = new ElectronIsolatedRuntime({
+      store,
+      bridgeManager,
+      electronDeps: harness.deps,
+      resolveProxyUrl: async () => undefined
+    })
+    runtime.attachWindow(harness.window)
+    await runtime.handleAccountPinnedChanged(pinnedA.id, true)
+    await runtime.handleAccountPinnedChanged(pinnedB.id, true)
+    for (const acc of [u1, u2, u3, u4]) {
+      await runtime.activateAccount(acc.id, { x: 0, y: 0, width: 800, height: 600 })
+    }
+
+    // 2 pinned + 4 unpinned views: pinned do not consume the unpinned capacity of 4.
+    for (const acc of [pinnedA, pinnedB, u1, u2, u3, u4]) {
+      expect(runtime.getAccountRuntimeSnapshot(acc.id).isWarm).toBe(true)
+    }
+    const createdBefore = harness.createdViews.length
+    const u1View = harness.createdViews.find(
+      (v) => v.params.account.id === u1.id
+    )!
+    const u1Loads = u1View.loadedUrls.length
+
+    // Switching back to U1 reuses its existing view without re-creating or re-navigating.
+    await runtime.activateAccount(u1.id, { x: 0, y: 0, width: 800, height: 600 })
+    expect(harness.createdViews.length).toBe(createdBefore)
+    expect(u1View.loadedUrls.length).toBe(u1Loads)
 
     await runtime.dispose()
   })
@@ -1159,9 +1211,11 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     await flushCdp()
 
     // Delay = 0: leaving the window idles unpinned views immediately; pinned stays awake.
+    // Network/timers must never be background-throttled, otherwise Muse drops WebSocket heartbeats
+    // and marks the account offline instead of idle.
     runtime.handleHostWindowFocusChanged(false)
     await flushCdp()
-    expect(unpinnedView.backgroundThrottling.at(-1)).toBe(true)
+    expect(unpinnedView.backgroundThrottling.at(-1)).toBe(false)
     expect(pinnedView.backgroundThrottling.at(-1)).toBe(false)
     expect(lastFocusEmulation(unpinnedView)).toBe(false)
     expect(lastFocusEmulation(pinnedView)).toBe(true)
@@ -1186,9 +1240,17 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
       expect(lastFocusEmulation(unpinnedView)).toBe(true)
       vi.advanceTimersByTime(1_000)
       await flushCdp()
-      expect(unpinnedView.backgroundThrottling.at(-1)).toBe(true)
+      expect(unpinnedView.backgroundThrottling.at(-1)).toBe(false)
       expect(lastFocusEmulation(unpinnedView)).toBe(false)
       expect(focusEvents(unpinnedView).at(-1)).toBe('blur')
+      expect(
+        unpinnedView.cdp.commands.some(
+          (c) =>
+            c.method === 'Runtime.evaluate' &&
+            String(c.params?.expression ?? '').includes('visibilitychange')
+        )
+      ).toBe(false)
+      expect(runtime.getAccountRuntimeSnapshot(unpinned.id).liveState).toBe('idle')
       expect(pinnedView.backgroundThrottling.at(-1)).toBe(false)
       expect(lastFocusEmulation(pinnedView)).toBe(true)
 
@@ -1977,27 +2039,92 @@ describe('ElectronIsolatedRuntime: reload after failure, live status refresh & a
     await runtime.dispose()
   })
 
-  it('keeps native views detached after hideAll even when background recovery/reload re-prepares the account', async () => {
+  it('periodically re-fetches the port exit IP and heals a long-lived error without manual refresh', async () => {
+    const { store, runtime, account, egress, slotId, harness } = await createRecoveryHarness()
+    await runtime.activateAccount(account.id, bounds)
+    const view = harness.createdViews[0]!
+    const initialVerifyCount = egress.verifyCount
+    expect(store.getAccount(account.id)?.lastVerifiedExitIp).toBe('203.0.113.9')
+
+    // Upstream port now exits from a different IP; background scan must pick it up automatically.
+    egress.exitIp = '203.0.113.88'
+    egress.latencyMs = 188
+    await runtime.scanAccountEgressNow()
+    expect(egress.verifyCount).toBeGreaterThan(initialVerifyCount)
+    expect(store.getAccount(account.id)?.lastVerifiedExitIp).toBe('203.0.113.88')
+    expect(store.getProxySlot(slotId)?.lastExitIp).toBe('203.0.113.88')
+    expect(store.getProxySlot(slotId)?.lastLatencyMs).toBe(188)
+
+    // Simulate a long-lived error state, then let the periodic scan re-probe and recover it.
+    egress.ok = false
+    await runtime.refreshAccountStatus(account.id)
+    expect(runtime.getAccountRuntimeSnapshot(account.id).liveState).toBe('error')
+    expect(runtime.getAccountRuntimeSnapshot(account.id).network.proxyStatus).toBe('error')
+
+    egress.ok = true
+    egress.exitIp = '203.0.113.99'
+    egress.latencyMs = 199
+    await runtime.scanAccountEgressNow()
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      if (runtime.getAccountRuntimeSnapshot(account.id).liveState === 'idle') break
+    }
+    const healed = runtime.getAccountRuntimeSnapshot(account.id)
+    expect(healed.network.proxyStatus).toBe('connected')
+    expect(healed.network.lastError).toBeUndefined()
+    expect(healed.network.verifiedExitIp).toBe('203.0.113.99')
+    expect(store.getAccount(account.id)?.lastVerifiedExitIp).toBe('203.0.113.99')
+    expect(store.getProxySlot(slotId)?.lastExitIp).toBe('203.0.113.99')
+    expect(healed.liveState).toBe('idle')
+
+    // A transient failed periodic probe must not kill/reload a healthy idle page.
+    const urlCountBefore = view.loadedUrls.length
+    egress.ok = false
+    await runtime.scanAccountEgressNow()
+    const stable = runtime.getAccountRuntimeSnapshot(account.id)
+    expect(stable.liveState).toBe('idle')
+    expect(stable.network.proxyStatus).toBe('connected')
+    expect(view.loadedUrls.length).toBe(urlCountBefore)
+
+    await runtime.dispose()
+  })
+
+  it('keeps the native loading background in sync with the app theme', async () => {
+    const { harness, runtime, account, store } = await createRecoveryHarness()
+    await store.updateSettings({ theme: 'light' })
+    await runtime.activateAccount(account.id, bounds)
+    const view = harness.createdViews[0]!
+    expect(view.backgroundColors.at(-1)).toBe('#ffffff')
+
+    await store.updateSettings({ theme: 'dark' })
+    runtime.handleAppThemeChanged()
+    expect(view.backgroundColors.at(-1)).toBe('#1e1e20')
+
+    await runtime.dispose()
+  })
+
+  it('keeps native views attached but hidden after hideAll so background reloads stay uninterrupted', async () => {
     const { harness, runtime, account, egress } = await createRecoveryHarness()
     await runtime.activateAccount(account.id, bounds)
     expect(harness.attachedViews.size).toBe(1)
 
     // User switches to another route / opens an overlay → renderer hides all native views.
+    // The views stay attached (hidden only) so loading/reload is not paused.
     await runtime.hideAll()
-    expect(harness.attachedViews.size).toBe(0)
+    expect(harness.attachedViews.size).toBe(1)
 
-    // Background recovery (bridge crash → retry → re-prepare + reload) must never re-attach the
-    // native Muse view on top of the page the user is currently looking at.
+    // Background recovery (bridge crash → retry → re-prepare + reload) must never re-show the
+    // native Muse view on top of the page the user is currently looking at, while keeping it live.
     await (
       runtime as unknown as { handleBridgeCrash(id: string, err: Error): Promise<void> }
     ).handleBridgeCrash(account.id, new Error('background bridge crash'))
-    expect(harness.attachedViews.size).toBe(0)
+    expect(harness.attachedViews.size).toBe(1)
     egress.ok = true
     await runtime.reloadAccount(account.id)
     expect(runtime.getAccountRuntimeSnapshot(account.id).liveState).toBe('idle')
-    expect(harness.attachedViews.size).toBe(0)
+    expect(harness.attachedViews.size).toBe(1)
 
-    // Returning to the Muse route explicitly activates and re-attaches the view.
+    // Returning to the Muse route explicitly activates and re-shows the same attached view.
     await runtime.activateAccount(account.id, bounds)
     expect(harness.attachedViews.size).toBe(1)
 

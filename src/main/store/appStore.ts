@@ -100,6 +100,10 @@ export function createDefaultSettings(): AppSettings {
       customUserAgent: 'MuseIsle-Orchestrator/0.1',
       customHeaders: {},
       proxyMode: 'system'
+    },
+    translation: {
+      provider: 'google',
+      customApiUrl: ''
     }
   }
 }
@@ -306,6 +310,7 @@ function mergeSettings(raw: unknown): AppSettings {
   const memory = isRecord(raw.memory) ? raw.memory : {}
   const mcp = isRecord(raw.mcp) ? raw.mcp : {}
   const orchestrator = isRecord(raw.orchestrator) ? raw.orchestrator : {}
+  const translation = isRecord(raw.translation) ? raw.translation : {}
 
   const alreadyMigrated = raw.themeDefaultMigratedV2 === true
   const rawTheme =
@@ -318,7 +323,13 @@ function mergeSettings(raw: unknown): AppSettings {
   return {
     theme: resolvedTheme,
     themeDefaultMigratedV2: true,
-    locale: raw.locale === 'en-US' || raw.locale === 'zh-CN' ? raw.locale : defaults.locale,
+    locale:
+      raw.locale === 'zh-CN' ||
+      raw.locale === 'zh-TW' ||
+      raw.locale === 'en-US' ||
+      raw.locale === 'ja-JP'
+        ? raw.locale
+        : defaults.locale,
     isolation: {
       warmPoolSize:
         typeof isolation.warmPoolSize === 'number'
@@ -463,6 +474,18 @@ function mergeSettings(raw: unknown): AppSettings {
         typeof orchestrator.customProxyUrl === 'string' && orchestrator.customProxyUrl.trim()
           ? orchestrator.customProxyUrl.trim()
           : undefined
+    },
+    translation: {
+      provider:
+        translation.provider === 'google' ||
+        translation.provider === 'bing' ||
+        translation.provider === 'custom'
+          ? translation.provider
+          : defaults.translation.provider,
+      customApiUrl:
+        typeof translation.customApiUrl === 'string' && translation.customApiUrl.trim()
+          ? translation.customApiUrl.trim()
+          : defaults.translation.customApiUrl
     }
   }
 }
@@ -517,7 +540,8 @@ export class AppStore {
         isolation: { ...current.isolation, ...(patch.isolation ?? {}) },
         memory: { ...current.memory, ...(patch.memory ?? {}) },
         mcp: { ...current.mcp, ...(patch.mcp ?? {}), host: '127.0.0.1' },
-        orchestrator: { ...current.orchestrator, ...(patch.orchestrator ?? {}) }
+        orchestrator: { ...current.orchestrator, ...(patch.orchestrator ?? {}) },
+        translation: { ...current.translation, ...(patch.translation ?? {}) }
       })
       if (merged.isolation.staggerMaxMs < merged.isolation.staggerMinMs) {
         merged.isolation.staggerMaxMs = merged.isolation.staggerMinMs

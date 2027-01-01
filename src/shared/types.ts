@@ -419,7 +419,32 @@ export interface IsolationSettings {
 
 export type ThemeMode = 'system' | 'light' | 'dark'
 
-export type LocaleCode = 'zh-CN' | 'en-US'
+export type LocaleCode = 'zh-CN' | 'zh-TW' | 'en-US' | 'ja-JP'
+
+export type TranslationProvider = 'google' | 'bing' | 'custom'
+
+export interface TranslationSettings {
+  provider: TranslationProvider
+  /** Custom translation API endpoint (POST JSON { q, source, target, format }). */
+  customApiUrl: string
+}
+
+export interface TranslationConfigView extends TranslationSettings {
+  hasCustomApiKey: boolean
+}
+
+export interface TranslationConfigUpdateInput {
+  provider?: TranslationProvider
+  customApiUrl?: string
+  customApiKey?: string
+  clearCustomApiKey?: boolean
+}
+
+export interface TranslationTestResult {
+  ok: boolean
+  message: string
+  sample?: string
+}
 
 export interface AppSettings {
   theme: ThemeMode
@@ -430,6 +455,7 @@ export interface AppSettings {
   memory: MemorySettings
   mcp: McpSettings
   orchestrator: OrchestratorConfig
+  translation: TranslationSettings
 }
 
 export interface NetworkAuditSnapshot {

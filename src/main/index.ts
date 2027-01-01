@@ -39,6 +39,7 @@ import { AppStore } from './store/appStore'
 import { resolveUserDataDir } from './store/userDataDir'
 import { SecretStore } from './store/secretStore'
 import { AppUpdateService, type UpdateFetchResponse } from './updater/updateService'
+import { TooltipWindowManager } from './ui/tooltipWindow'
 
 // -----------------------------------------------------------------------------
 // Anti-Chain-Ban Chromium Switches (MUST run before app.whenReady())
@@ -173,6 +174,7 @@ async function bootstrap(): Promise<void> {
   const appStore = new AppStore(userDataDir)
   const initialSettings = appStore.getSettings()
   syncNativeWindowTheme(initialSettings.theme)
+  let activeRuntime: ElectronIsolatedRuntime | null = null
   const memoryStore = new MemoryStore(userDataDir)
 
   // Follow OS light/dark switches while the user setting is "system": update the native
@@ -182,6 +184,7 @@ async function bootstrap(): Promise<void> {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.setBackgroundColor(getWindowBackgroundColor(mode))
     }
+    activeRuntime?.handleAppThemeChanged()
     sendToRenderer(
       IPC_CHANNELS.events.systemThemeChanged,
       nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
@@ -277,6 +280,7 @@ async function bootstrap(): Promise<void> {
       }
     }
   })
+  activeRuntime = runtime
 
   const museBridge = new MuseBridge({
     store: appStore,
@@ -377,6 +381,9 @@ async function bootstrap(): Promise<void> {
     }
   })
 
+  const tooltipManager = new TooltipWindowManager()
+  tooltipManager.register()
+
   const unregisterIpc = registerIpcHandlers({
     appStore,
     secretStore,
@@ -398,6 +405,7 @@ async function bootstrap(): Promise<void> {
     },
     onThemeChanged: (theme) => {
       syncNativeWindowTheme(theme)
+      activeRuntime?.handleAppThemeChanged()
     }
   })
 
@@ -450,6 +458,7 @@ async function bootstrap(): Promise<void> {
 
   disposeServices = async () => {
     unregisterIpc()
+    tooltipManager.dispose()
     updateService.cancel()
     avatarService.dispose()
     await mcpServer.stop().catch(() => undefined)

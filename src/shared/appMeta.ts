@@ -4,11 +4,11 @@
  */
 export const APP_NAME = 'MuseIsle Reborn'
 /** Semantic base version kept in sync with package.json. */
-export const APP_VERSION = '0.2.1'
+export const APP_VERSION = '0.2.2'
 /** Semantic package version of this fixed build. */
-export const APP_BUILD_VERSION = '0.2.1'
+export const APP_BUILD_VERSION = '0.2.2'
 /** Human-facing release name shown on the About page. */
-export const APP_VERSION_LABEL = '0.2.1'
+export const APP_VERSION_LABEL = '0.2.2'
 
 /** Our project repository (source of updates). */
 export const APP_REPO_URL = 'https://github.com/qingxuan1231/museisle-reborn'
@@ -17,7 +17,7 @@ export const APP_REPO_LABEL = 'qingxuan1231/museisle-reborn'
 /** Windows installer asset published in GitHub Releases for this build.
  * The updater also recognises the pre-rename MuseIsle-Setup-* names so
  * 0.1.0-fix.x installs can upgrade in place. */
-export const APP_SETUP_ASSET_NAME = 'MuseIsle-Reborn-Setup-0.2.1-x64.exe'
+export const APP_SETUP_ASSET_NAME = 'MuseIsle-Reborn-Setup-0.2.2-x64.exe'
 /** Direct download of the newest release's installer (GitHub "latest release asset" permalink). */
 export const APP_DOWNLOAD_URL = `${APP_REPO_URL}/releases/latest/download/${APP_SETUP_ASSET_NAME}`
 /** Upstream project this fork is based on. */
@@ -38,54 +38,13 @@ export interface ReleaseHighlight {
 /** What this build changes compared with upstream 0.1.0 / 0.1.0-fix.2. */
 export const APP_RELEASE_HIGHLIGHTS: ReleaseHighlight[] = [
   {
-    title: '离开窗口延迟闲置',
+    title: '功能更新',
     detail:
-      '离开客户端窗口不再立刻把未置顶账号切进闲置：可在「隔离与调度」中手填离开多少分钟后再进入闲置（0 = 立即），回到窗口立即恢复；置顶常驻账号不受影响。'
+      '端口出口 IP 每 120 秒经各账号代理端口自动刷新，探测前强制新建连接并同步写回账号与代理槽位；连接器 OAuth 授权直接解包中转链接直达授权页并自动重试；Muse 页面下载立即显示进度条、文件大小与速度并支持取消；页面出现「發生錯誤」、断网或端口中断后自动重载恢复；支持双屏分栏、置顶账号常驻保活、切换账号保留原页面不重载，离开窗口后未置顶账号按设定延迟进入闲置并保留界面；内嵌网页支持按界面语言翻译（谷歌 / 必应 / 自定义 API），可从顶栏按钮一键开关并自动翻译新消息。'
   },
   {
-    title: '侧边账号拖动排序',
-    detail:
-      '按住账号卡片约 200ms 后拖动即可调整位置：卡片放大悬浮、其余账号弹簧让位、虚线滑动指示器标出落点，松手保存顺序并在重启后保持；协作与独立两组分别排序，手动顺序优先于置顶。'
-  },
-  {
-    title: '正式更名 MuseIsle Reborn',
-    detail:
-      '显示名统一为 MuseIsle Reborn，补齐 MIT LICENSE 与上游出处说明；账号、代理与登录数据目录保持不变，升级不会丢数据，旧版 0.1.0-fix.2 仍保留在 Releases 中可下载回退。'
-  },
-  {
-    title: '页面刷新与状态恢复',
-    detail:
-      '刷新按钮改为显式重新导航，不再被错误页或站点 beforeunload 拦截吞掉；断网、端口中断或本地桥崩溃后按退避间隔自动重试并重载，恢复后状态自动回到「空闲」，无需再手动点「熔断隔离」。'
-  },
-  {
-    title: '出口状态实时探测',
-    detail:
-      '「防泄漏体检 / 刷新状态」改为经账号代理实时重测出口 IP、国家与延迟，并写回账号与代理槽位；失败时如实标红并给出原因，恢复后自动清除，侧栏/顶栏徽标同步刷新。'
-  },
-  {
-    title: '右键菜单与提示不再被遮挡',
-    detail:
-      '账号右键菜单改为 body 浮层并按视口自动上翻、左右夹紧、过高内部滚动，不再被侧栏裁切；Toast 提示移到侧栏底部 DOM 区域，不再被原生 Muse 视图盖住。'
-  },
-  {
-    title: '左右分屏语义修正',
-    detail:
-      '开启分屏时把当前页固定在右侧锚点，左侧随侧栏切换其他账号；点击右侧固定账号或在菜单选择「设为双屏右侧视图」时正确关闭 / 左右互换。'
-  },
-  {
-    title: '后台恢复不再盖住当前页',
-    detail:
-      '切到协调者、群聊、记忆、设置等页面或打开弹窗后，后台自动恢复、重载与探测不会再重新挂出 Muse 原生视图覆盖当前页面。'
-  },
-  {
-    title: '置顶常驻热保活修复',
-    detail:
-      '置顶账号在启动时按错峰延迟后台预热并关闭 Chromium 后台节流，切走或隐藏后页面仍保持活跃；切换代理/指纹/可见性或重启后自动恢复常驻，不再一置顶就掉活。'
-  },
-  {
-    title: '更新检查联网修复',
-    detail:
-      '反关联开关 host-resolver-rules 会让 Chromium 把所有外部域名解析为 NOTFOUND，导致更新检查与国内镜像全部报 ERR_NAME_NOT_RESOLVED；更新检查与下载改用 Node 原生网络栈，失败时回退 Chromium 网络栈（可走系统代理）。'
+    title: '界面优化',
+    detail: '对用户体验进行了一些优化。'
   }
 ]
 

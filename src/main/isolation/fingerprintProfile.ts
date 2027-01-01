@@ -356,7 +356,6 @@ export async function dispatchWindowFocusEventViaCdp(
           setTimeout(() => {
             window.dispatchEvent(new Event(${JSON.stringify(event)}));
             document.dispatchEvent(new Event(${JSON.stringify(event)}));
-            document.dispatchEvent(new Event('visibilitychange'));
             resolve(true);
           }, 250);
         })`,

@@ -3,6 +3,7 @@ import { AlertCircle, CheckCircle2, Info, ShieldAlert, X } from 'lucide-react'
 import { AccountModal } from '@/components/accounts/AccountModal'
 import { VisibilityToggleModal } from '@/components/accounts/VisibilityToggleModal'
 import { CommandPalette } from '@/components/common/CommandPalette'
+import { TooltipLayer } from '@/components/common/TooltipLayer'
 import { ApprovalToast } from '@/components/mcp/ApprovalToast'
 import { MemoryView } from '@/components/memory/MemoryView'
 import { MuseViewportHost } from '@/components/muse/MuseViewportHost'
@@ -191,6 +192,7 @@ export function App() {
       <CommandPalette />
       <ApprovalToast />
       <ToastStack />
+      <TooltipLayer />
     </div>
   )
 }

@@ -378,7 +378,7 @@ export function MuseAvatar({
     <span
       className={cn('relative inline-flex shrink-0 select-none items-center justify-center', className)}
       style={{ width: size, height: size }}
-      title={statusTitle || name}
+      title={statusTitle ? `${name} · ${statusTitle}` : name}
     >
       {!isMediaLoaded && (
         <span
@@ -518,7 +518,7 @@ export function MuseAvatar({
             statusDotClass
           )}
           style={{ width: dotSize, height: dotSize }}
-          title={statusTitle}
+          title={statusTitle ? `${name} · ${statusTitle}` : name}
         />
       )}
     </span>

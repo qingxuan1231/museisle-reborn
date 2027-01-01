@@ -2,10 +2,12 @@ import type {
   AccountHealth,
   AccountLiveState,
   AccountRuntimeSnapshot,
+  LocaleCode,
   MuseAccount,
   ProxySlot,
   ViewBounds
 } from '@shared/types'
+import { translate } from './i18n'
 
 export type WorkspaceRoute = 'muse' | 'orchestrator' | 'rooms' | 'memory' | 'settings'
 
@@ -184,11 +186,12 @@ export interface LiveStateMeta {
 
 export function getLiveStateMeta(
   liveState: AccountLiveState | undefined,
-  health: AccountHealth
+  health: AccountHealth,
+  locale?: LocaleCode
 ): LiveStateMeta {
   if (health === 'quarantined' || health === 'banned') {
     return {
-      label: health === 'banned' ? '已封禁' : '已隔离',
+      label: health === 'banned' ? translate(locale, 'statusBanned') : translate(locale, 'statusQuarantined'),
       dotClass: 'bg-status-error',
       textClass: 'text-status-error-ink',
       isBusy: false
@@ -198,42 +201,42 @@ export function getLiveStateMeta(
   switch (liveState) {
     case 'streaming':
       return {
-        label: '执行中',
+        label: translate(locale, 'statusStreaming'),
         dotClass: 'bg-status-busy animate-pulse',
         textClass: 'text-status-busy-ink',
         isBusy: true
       }
     case 'connecting':
       return {
-        label: '连接中',
+        label: translate(locale, 'statusConnecting'),
         dotClass: 'bg-status-busy animate-pulse',
         textClass: 'text-status-busy-ink',
         isBusy: true
       }
     case 'waiting_approval':
       return {
-        label: '待审批',
+        label: translate(locale, 'statusWaitingApproval'),
         dotClass: 'bg-status-attention',
         textClass: 'text-status-attention-ink',
         isBusy: false
       }
     case 'blocked':
       return {
-        label: '已阻断',
+        label: translate(locale, 'statusBlocked'),
         dotClass: 'bg-status-error',
         textClass: 'text-status-error-ink',
         isBusy: false
       }
     case 'error':
       return {
-        label: '异常',
+        label: translate(locale, 'statusError'),
         dotClass: 'bg-status-error',
         textClass: 'text-status-error-ink',
         isBusy: false
       }
     case 'idle':
       return {
-        label: '空闲',
+        label: translate(locale, 'statusIdle'),
         dotClass: 'bg-status-online',
         textClass: 'text-status-online-ink',
         isBusy: false
@@ -241,7 +244,7 @@ export function getLiveStateMeta(
     case 'offline':
     default:
       return {
-        label: '离线',
+        label: translate(locale, 'statusOffline'),
         dotClass: 'bg-status-offline',
         textClass: 'text-status-offline-ink',
         isBusy: false

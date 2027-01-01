@@ -197,6 +197,7 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
       ? Math.min(99, Math.round((progress.receivedBytes / progress.totalBytes) * 100))
       : 0)
   const isUpToDate = check?.status === 'up_to_date'
+  const localNewer = isUpToDate && Boolean(check?.localNewer)
 
   return createPortal(
     <div
@@ -258,27 +259,32 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
                     <span className="text-ink-muted">当前版本</span>
                     <span className="font-medium text-ink">{APP_VERSION_LABEL}</span>
                   </div>
-                  <div className="mt-1.5 flex items-center justify-between gap-3">
-                    <span className="text-ink-muted">最新版本</span>
-                    <span className="font-medium text-ink">
-                      {check.tagName ?? check.latestVersion ?? '最新 Release'}
-                      {isUpToDate ? '（已是最新）' : ''}
-                    </span>
-                  </div>
-                  <div className="mt-1.5 flex items-center justify-between gap-3">
-                    <span className="text-ink-muted">安装包</span>
-                    <span className="truncate text-right font-medium text-ink">{check.assetName}</span>
-                  </div>
-                  <div className="mt-1.5 flex items-center justify-between gap-3">
-                    <span className="text-ink-muted">大小 / 发布时间</span>
-                    <span className="text-ink-secondary">
-                      {formatBytes(check.assetSize)}
-                      {check.publishedAt ? ` · ${new Date(check.publishedAt).toLocaleDateString()}` : ''}
-                    </span>
-                  </div>
+                  {!localNewer && (
+                    <div className="mt-1.5 flex items-center justify-between gap-3">
+                      <span className="text-ink-muted">最新版本</span>
+                      <span className="font-medium text-ink">
+                        {check.tagName ?? check.latestVersion ?? '最新 Release'}
+                      </span>
+                    </div>
+                  )}
+                  {!localNewer && (
+                    <>
+                      <div className="mt-1.5 flex items-center justify-between gap-3">
+                        <span className="text-ink-muted">安装包</span>
+                        <span className="truncate text-right font-medium text-ink">{check.assetName}</span>
+                      </div>
+                      <div className="mt-1.5 flex items-center justify-between gap-3">
+                        <span className="text-ink-muted">大小 / 发布时间</span>
+                        <span className="text-ink-secondary">
+                          {formatBytes(check.assetSize)}
+                          {check.publishedAt ? ` · ${new Date(check.publishedAt).toLocaleDateString()}` : ''}
+                        </span>
+                      </div>
+                    </>
+                  )}
                 </div>
 
-                {stage === 'ready' && check.releaseNotes && (
+                {stage === 'ready' && check.releaseNotes && !isUpToDate && (
                   <div
                     className="max-h-28 overflow-y-auto whitespace-pre-wrap rounded-xl border border-line bg-main px-3.5 py-2.5 text-[11.5px] leading-relaxed text-ink-secondary"
                     title="Release 说明"
@@ -287,7 +293,14 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
                   </div>
                 )}
 
-                {(stage === 'ready' || stage === 'download_failed') && (
+                {stage === 'ready' && isUpToDate && (
+                  <div className="flex items-center gap-2.5 rounded-xl border border-status-online/30 bg-status-online/10 px-3.5 py-3 text-[12.5px] leading-relaxed text-ink">
+                    <CheckCircle2 className="size-4 shrink-0 text-status-online" />
+                    <p className="font-medium">当前为最新版本</p>
+                  </div>
+                )}
+
+                {(stage === 'ready' || stage === 'download_failed') && !localNewer && (
                   <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-main px-3.5 py-2.5 text-[12px]">
                     <label htmlFor="update-download-line" className="shrink-0 text-ink-muted">
                       下载线路
@@ -430,14 +443,16 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
               >
                 关闭
               </button>
-              <button
-                type="button"
-                onClick={() => void handleStartDownload()}
-                className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-600 px-3.5 py-2 text-[12.5px] font-medium text-accent-fg shadow-soft transition-colors hover:bg-accent-700"
-              >
-                <Download className="size-4" />
-                {isUpToDate ? '重新下载并安装' : '开始下载'}
-              </button>
+              {!localNewer && (
+                <button
+                  type="button"
+                  onClick={() => void handleStartDownload()}
+                  className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-600 px-3.5 py-2 text-[12.5px] font-medium text-accent-fg shadow-soft transition-colors hover:bg-accent-700"
+                >
+                  <Download className="size-4" />
+                  {isUpToDate ? '重新下载并安装' : '开始下载'}
+                </button>
+              )}
             </>
           )}
 

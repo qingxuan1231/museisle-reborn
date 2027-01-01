@@ -93,6 +93,58 @@ export function normalizeVersionTag(value: string | undefined | null): string {
     .toLowerCase()
 }
 
+/**
+ * Compare two release version strings (`v0.2.2`, `0.1.0-fix.2`, ...).
+ * This project's `-fix.N` suffix is a post-release hotfix, so `0.1.0-fix.1` is NEWER than
+ * `0.1.0` (standard semver would treat a hyphen suffix as a prerelease and order it lower).
+ * Returns >0 when a is newer than b, <0 when older, 0 when equal.
+ */
+export function compareVersionTags(a: string | undefined | null, b: string | undefined | null): number {
+  const left = normalizeVersionTag(a)
+  const right = normalizeVersionTag(b)
+  if (!left && !right) return 0
+  if (!left) return -1
+  if (!right) return 1
+  if (left === right) return 0
+
+  const parse = (value: string): { core: number[]; suffix: string } | null => {
+    const match = /^(\d+(?:\.\d+)*)(?:-([0-9a-z.-]+))?(?:\+.*)?$/i.exec(value)
+    if (!match) return null
+    return {
+      core: match[1]!.split('.').map((part) => Number(part)),
+      suffix: (match[2] ?? '').toLowerCase()
+    }
+  }
+
+  const pa = parse(left)
+  const pb = parse(right)
+  if (!pa || !pb) return left.localeCompare(right)
+
+  const coreLen = Math.max(pa.core.length, pb.core.length)
+  for (let i = 0; i < coreLen; i += 1) {
+    const diff = (pa.core[i] ?? 0) - (pb.core[i] ?? 0)
+    if (diff !== 0) return diff > 0 ? 1 : -1
+  }
+  if (pa.suffix === pb.suffix) return 0
+
+  const fixA = /^fix(?:\.(\d+))?$/.exec(pa.suffix)
+  const fixB = /^fix(?:\.(\d+))?$/.exec(pb.suffix)
+  const rank = (suffix: string, fix: RegExpExecArray | null): number => {
+    if (!suffix) return 1 // plain release
+    if (fix) return 2 // project post-release hotfix
+    return 0 // other prerelease tags sort below the plain release
+  }
+  const rankA = rank(pa.suffix, fixA)
+  const rankB = rank(pb.suffix, fixB)
+  if (rankA !== rankB) return rankA > rankB ? 1 : -1
+  if (fixA && fixB) {
+    const numA = fixA[1] ? Number(fixA[1]) : 1
+    const numB = fixB[1] ? Number(fixB[1]) : 1
+    if (numA !== numB) return numA > numB ? 1 : -1
+  }
+  return pa.suffix > pb.suffix ? 1 : -1
+}
+
 function sanitizeAssetName(name: string): string {
   const base = basename(name).replace(/[^\w.\-+]/g, '_')
   return /\.exe$/i.test(base) ? base : ''
@@ -184,11 +236,16 @@ export class AppUpdateService {
         }
 
         const upToDate =
-          latestVersion !== undefined && latestVersion === normalizeVersionTag(currentVersion)
+          latestVersion !== undefined &&
+          compareVersionTags(latestVersion, currentVersion) <= 0
+        const localNewer =
+          latestVersion !== undefined &&
+          compareVersionTags(latestVersion, currentVersion) < 0
         return {
           status: upToDate ? 'up_to_date' : 'update_available',
           currentVersion,
           latestVersion,
+          localNewer,
           tagName,
           releaseName: typeof data.name === 'string' ? data.name : undefined,
           releaseNotes: typeof data.body === 'string' ? data.body.slice(0, 4000) : undefined,
@@ -196,7 +253,8 @@ export class AppUpdateService {
           assetSize: typeof asset.size === 'number' ? asset.size : undefined,
           downloadUrl: asset.browser_download_url,
           htmlUrl: typeof data.html_url === 'string' ? data.html_url : undefined,
-          publishedAt: typeof data.published_at === 'string' ? data.published_at : undefined
+          publishedAt: typeof data.published_at === 'string' ? data.published_at : undefined,
+          message: localNewer ? '当前为最新版本' : undefined
         }
       }
     } catch (err) {
@@ -282,17 +340,22 @@ export class AppUpdateService {
           const probe = await this.probeMirror(candidate)
           if (probe.status !== undefined) anyReachable = true
           if (probe.ok) {
-            const upToDate = normalized.length > 0 && normalized === normalizeVersionTag(currentVersion)
+            const cmp = normalized.length > 0 ? compareVersionTags(normalized, currentVersion) : 1
+            const upToDate = normalized.length > 0 && cmp <= 0
+            const localNewer = normalized.length > 0 && cmp < 0
             return {
               status: upToDate ? 'up_to_date' : 'update_available',
               currentVersion,
               latestVersion: normalized || undefined,
+              localNewer,
               tagName: latestTag,
               releaseName: '最新 Release（经国内镜像探测）',
               assetName,
               assetSize: probe.size,
               downloadUrl: githubAssetUrl,
-              message: `GitHub API 不可达（${apiMessage}），已从最新 Release ${latestTag} 获取安装包地址并经 ${candidate.lineLabel} 探测可用。`
+              message: localNewer
+                ? '当前为最新版本'
+                : `GitHub API 不可达（${apiMessage}），已从最新 Release ${latestTag} 获取安装包地址并经 ${candidate.lineLabel} 探测可用。`
             }
           }
           if (probe.status === 404) sawNotFound = true

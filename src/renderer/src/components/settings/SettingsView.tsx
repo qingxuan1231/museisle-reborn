@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import {
   Activity,
   Check,
+  ChevronDown,
   Compass,
   Copy,
   Download,
@@ -39,6 +40,7 @@ import {
 import type { McpClientSnippets, UpdateCheckResult } from '@shared/ipc'
 import { clampMaxAccountsPerProxy, getSlotAssignedAccountIds } from '@shared/proxyPool'
 import type {
+  LocaleCode,
   ManualObserverMode,
   McpApprovalMode,
   McpRoutingPolicy,
@@ -46,10 +48,15 @@ import type {
   OrchestratorTestResult,
   OrchestratorToolCallMode,
   ProxyScheme,
-  ThemeMode
+  ThemeMode,
+  TranslationConfigView,
+  TranslationProvider,
+  TranslationTestResult
 } from '@shared/types'
 import { cn } from '@/lib/cn'
 import { getMuseIsleApi } from '@/lib/ipcClient'
+import { LOCALE_OPTIONS, translate, type MessageKey } from '@/lib/i18n'
+import { translateSettingsRoot } from '@/lib/settingsPhrases'
 import { type SettingsTab, useAppStore } from '@/store/useAppStore'
 import { UpdateModal } from './UpdateModal'
 
@@ -92,10 +99,112 @@ export function SettingsView() {
   const toggleMcpServer = useAppStore((s) => s.toggleMcpServer)
   const refreshMcpStatus = useAppStore((s) => s.refreshMcpStatus)
   const pushToast = useAppStore((s) => s.pushToast)
+  const tr = (key: MessageKey): string => translate(settings.locale, key)
+
+  const saveTranslationDraft = async (): Promise<boolean> => {
+    const api = getMuseIsleApi()
+    if (!api) return false
+    setTranslationSaving(true)
+    try {
+      const cfg = await api.translation.updateConfig({
+        provider: translationProvider,
+        customApiUrl: translationCustomUrl,
+        ...(translationApiKeyInput.trim() ? { customApiKey: translationApiKeyInput.trim() } : {})
+      })
+      setTranslationConfig(cfg)
+      setTranslationProvider(cfg.provider)
+      setTranslationCustomUrl(cfg.customApiUrl)
+      setTranslationApiKeyInput('')
+      return true
+    } catch (err) {
+      pushToast({
+        tone: 'error',
+        title: tr('translationSaveFailed'),
+        detail: err instanceof Error ? err.message : String(err)
+      })
+      return false
+    } finally {
+      setTranslationSaving(false)
+    }
+  }
+
+  const handleSaveTranslation = async () => {
+    if (await saveTranslationDraft()) {
+      pushToast({ tone: 'success', title: tr('translationSaved') })
+    }
+  }
+
+  const handleTestTranslation = async () => {
+    if (!(await saveTranslationDraft())) return
+    const api = getMuseIsleApi()
+    if (!api) return
+    setTranslationTesting(true)
+    setTranslationTestResult(null)
+    try {
+      const result = await api.translation.test()
+      setTranslationTestResult(result)
+      pushToast({
+        tone: result.ok ? 'success' : 'error',
+        title: result.ok ? tr('translationTestOk') : tr('translationTestFail'),
+        detail: result.sample || result.message
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      setTranslationTestResult({ ok: false, message })
+    } finally {
+      setTranslationTesting(false)
+    }
+  }
+
+  const handleClearTranslationKey = async () => {
+    const api = getMuseIsleApi()
+    if (!api) return
+    setTranslationSaving(true)
+    try {
+      const cfg = await api.translation.updateConfig({ clearCustomApiKey: true })
+      setTranslationConfig(cfg)
+      setTranslationApiKeyInput('')
+      pushToast({ tone: 'success', title: tr('translationKeyCleared') })
+    } catch (err) {
+      pushToast({
+        tone: 'error',
+        title: tr('translationSaveFailed'),
+        detail: err instanceof Error ? err.message : String(err)
+      })
+    } finally {
+      setTranslationSaving(false)
+    }
+  }
 
   // --- Tab 1: Orchestrator ---
   const [baseUrl, setBaseUrl] = useState(settings.orchestrator.baseUrl)
   const [apiKeyInput, setApiKeyInput] = useState('')
+  const [translationConfig, setTranslationConfig] = useState<TranslationConfigView | null>(null)
+  const [translationProvider, setTranslationProvider] = useState<TranslationProvider>('google')
+  const [translationCustomUrl, setTranslationCustomUrl] = useState('')
+  const [translationApiKeyInput, setTranslationApiKeyInput] = useState('')
+  const [translationSaving, setTranslationSaving] = useState(false)
+  const [translationTesting, setTranslationTesting] = useState(false)
+  const [translationTestResult, setTranslationTestResult] = useState<TranslationTestResult | null>(
+    null
+  )
+  useEffect(() => {
+    let active = true
+    const api = getMuseIsleApi()
+    if (!api) return
+    void api.translation
+      .getConfig()
+      .then((cfg) => {
+        if (!active) return
+        setTranslationConfig(cfg)
+        setTranslationProvider(cfg.provider)
+        setTranslationCustomUrl(cfg.customApiUrl)
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [])
   const [model, setModel] = useState(settings.orchestrator.model)
   const [availableModels, setAvailableModels] = useState<string[]>([])
   const [fetchingModels, setFetchingModels] = useState(false)
@@ -157,8 +266,22 @@ export function SettingsView() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [mcpBusy, setMcpBusy] = useState(false)
   const [updateModalOpen, setUpdateModalOpen] = useState(false)
+  const [releaseNotesOpen, setReleaseNotesOpen] = useState(false)
   const [aboutCheck, setAboutCheck] = useState<UpdateCheckResult | null>(null)
   const [aboutChecking, setAboutChecking] = useState(false)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const settingsContentRef = useRef<HTMLDivElement>(null)
+  const scrollDragRef = useRef<{
+    startY: number
+    startScrollTop: number
+    maxScroll: number
+    maxTop: number
+  } | null>(null)
+  const [overlayScroll, setOverlayScroll] = useState({
+    visible: false,
+    top: 0,
+    height: 0
+  })
 
   // --- Tab 4: Memory & Appearance ---
   const [manualObserverMode, setManualObserverMode] = useState<ManualObserverMode>(
@@ -468,11 +591,11 @@ export function SettingsView() {
   }
 
   const tabs: Array<{ id: SettingsTab; label: string; icon: typeof Compass }> = [
-    { id: 'orchestrator', label: '协调者模型', icon: Compass },
-    { id: 'proxies', label: '代理池与防连坐', icon: Network },
-    { id: 'mcp', label: '本地 MCP 服务', icon: Server },
-    { id: 'memory', label: '记忆与外观', icon: Palette },
-    { id: 'about', label: '关于', icon: Info }
+    { id: 'orchestrator', label: tr('tabOrchestrator'), icon: Compass },
+    { id: 'proxies', label: tr('tabProxies'), icon: Network },
+    { id: 'mcp', label: tr('tabMcp'), icon: Server },
+    { id: 'memory', label: tr('tabMemory'), icon: Palette },
+    { id: 'about', label: tr('tabAbout'), icon: Info }
   ]
 
   const aboutEnvironment = getMuseIsleApi()?.versions
@@ -511,14 +634,102 @@ export function SettingsView() {
 
   useEffect(() => {
     if (settingsTab === 'about') {
+      setReleaseNotesOpen(false)
       void runAboutCheck()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settingsTab])
 
+  // Localize the rich content of the Orchestrator / Proxies / MCP settings tabs.
+  useEffect(() => {
+    const root = settingsContentRef.current
+    if (!root) return
+    if (settingsTab !== 'orchestrator' && settingsTab !== 'proxies' && settingsTab !== 'mcp') {
+      return
+    }
+    const apply = (): void => translateSettingsRoot(root, settings.locale)
+    apply()
+    const observer = new MutationObserver(() => apply())
+    observer.observe(root, { subtree: true, childList: true, characterData: true })
+    return () => observer.disconnect()
+  }, [settingsTab, settings.locale])
+
+  // About/settings panel: overlay scrollbar that sits over the right padding instead of
+  // reserving a native scrollbar gutter and shrinking the main content width.
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const update = () => {
+      const viewportHeight = el.clientHeight
+      const trackHeight = Math.max(0, viewportHeight - 12)
+      const maxScroll = el.scrollHeight - viewportHeight
+      if (maxScroll <= 1 || trackHeight <= 0) {
+        setOverlayScroll((prev) => (prev.visible ? { ...prev, visible: false } : prev))
+        return
+      }
+      const thumbHeight = Math.max(
+        28,
+        Math.round((viewportHeight / Math.max(el.scrollHeight, 1)) * trackHeight)
+      )
+      const maxTop = Math.max(0, trackHeight - thumbHeight)
+      const top = Math.round((el.scrollTop / maxScroll) * maxTop)
+      setOverlayScroll((prev) =>
+        prev.visible && prev.top === top && prev.height === thumbHeight
+          ? prev
+          : { visible: true, top, height: thumbHeight }
+      )
+    }
+    const frame = requestAnimationFrame(update)
+    const observer = new ResizeObserver(update)
+    observer.observe(el)
+    const content = el.firstElementChild
+    if (content) observer.observe(content)
+    el.addEventListener('scroll', update, { passive: true })
+    window.addEventListener('resize', update)
+    return () => {
+      cancelAnimationFrame(frame)
+      observer.disconnect()
+      el.removeEventListener('scroll', update)
+      window.removeEventListener('resize', update)
+    }
+  }, [settingsTab])
+
+  const handleScrollbarPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const el = scrollRef.current
+    if (!el) return
+    const trackHeight = Math.max(0, el.clientHeight - 12)
+    const maxTop = Math.max(0, trackHeight - overlayScroll.height)
+    const maxScroll = el.scrollHeight - el.clientHeight
+    if (maxTop <= 0 || maxScroll <= 0) return
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    scrollDragRef.current = {
+      startY: event.clientY,
+      startScrollTop: el.scrollTop,
+      maxScroll,
+      maxTop
+    }
+  }
+
+  const handleScrollbarPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const el = scrollRef.current
+    const drag = scrollDragRef.current
+    if (!el || !drag) return
+    el.scrollTop =
+      drag.startScrollTop + ((event.clientY - drag.startY) * drag.maxScroll) / drag.maxTop
+  }
+
+  const handleScrollbarPointerEnd = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!scrollDragRef.current) return
+    scrollDragRef.current = null
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+  }
+
   const aboutDownloadUrl =
     aboutCheck &&
-    (aboutCheck.status === 'update_available' || aboutCheck.status === 'up_to_date') &&
+    aboutCheck.status === 'update_available' &&
     aboutCheck.downloadUrl
       ? aboutCheck.downloadUrl
       : null
@@ -533,7 +744,7 @@ export function SettingsView() {
     <div className="flex h-full min-w-0 flex-1 bg-main">
       {/* Left Settings Navigation */}
       <div className="flex w-[216px] shrink-0 flex-col border-r border-line bg-canvas p-3">
-        <h1 className="px-2.5 pb-3 text-[14.5px] font-semibold text-ink">全局设置</h1>
+        <h1 className="px-2.5 pb-3 text-[14.5px] font-semibold text-ink">{tr('settingsTitle')}</h1>
         <nav className="space-y-1">
           {tabs.map((tab) => {
             const Icon = tab.icon
@@ -559,18 +770,15 @@ export function SettingsView() {
       </div>
 
       {/* Right Settings Panel */}
-      <div className="min-w-0 flex-1 overflow-y-auto px-7 py-6">
-        <div className="mx-auto max-w-3xl space-y-6">
+      <div className="relative min-w-0 flex-1">
+        <div ref={scrollRef} className="scrollbar-hidden h-full overflow-y-auto px-7 py-6">
+          <div ref={settingsContentRef} className="mx-auto max-w-3xl space-y-6">
           {/* TAB 1: ORCHESTRATOR */}
           {settingsTab === 'orchestrator' && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-ink">
-                  内置协调者模型（仅 OpenAI `/chat/completions`）
-                </h2>
-                <p className="mt-1 text-[12.5px] text-ink-muted">
-                  兼容 OpenAI 官方、DeepSeek、OpenRouter 及各类 OneAPI / NewAPI 网关。API Key 通过系统钥匙串加密保存，不落明文。
-                </p>
+                <h2 className="text-[16px] font-semibold text-ink">{tr('orchestratorTitle')}</h2>
+                <p className="mt-1 text-[12.5px] text-ink-muted">{tr('orchestratorSubtitle')}</p>
               </div>
 
               <div className="space-y-4 rounded-2xl border border-line bg-surface p-5 shadow-card">
@@ -903,10 +1111,8 @@ export function SettingsView() {
             return (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-ink">静态代理池与防连坐隔离策略</h2>
-                <p className="mt-1 text-[12.5px] text-ink-muted">
-                  支持单代理最多 1~3 个账号可控复用、大陆网络前置中转链路、启动前出口 IP 验真，以及异常代理连坐熔断隔离（Quarantine）。
-                </p>
+                <h2 className="text-[16px] font-semibold text-ink">{tr('proxiesTitle')}</h2>
+                <p className="mt-1 text-[12.5px] text-ink-muted">{tr('proxiesSubtitle')}</p>
               </div>
 
               {/* Mainland Relay Proxy & Per-Proxy Capacity */}
@@ -1256,7 +1462,7 @@ export function SettingsView() {
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
                   <div>
                     <label className="mb-1 block text-[12px] font-medium text-ink">
-                      热保活视图池容量 (1~8)
+                      未置顶热保活视图池容量 (1~8)
                     </label>
                     <input
                       type="number"
@@ -1353,12 +1559,8 @@ export function SettingsView() {
             <>
               <div className="flex items-start justify-between gap-4">
                 <div>
-                  <h2 className="text-[16px] font-semibold text-ink">
-                    本地 MCP 服务（对接 Claude Code / Codex）
-                  </h2>
-                  <p className="mt-1 text-[12.5px] text-ink-muted">
-                    仅监听本机回环 <code className="font-mono">127.0.0.1</code>，支持 Bearer Token 鉴权、桌面审批弹窗与单号防刷封限流。独立空间账号对 MCP 彻底隐身。
-                  </p>
+                  <h2 className="text-[16px] font-semibold text-ink">{tr('mcpTitle')}</h2>
+                  <p className="mt-1 text-[12.5px] text-ink-muted">{tr('mcpSubtitle')}</p>
                 </div>
 
                 <button
@@ -1580,34 +1782,32 @@ export function SettingsView() {
           {settingsTab === 'memory' && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-ink">记忆采集与 Muse 外观主题</h2>
-                <p className="mt-1 text-[12.5px] text-ink-muted">
-                  独立空间账号在主进程强制零采集，以下观察设置仅作用于「协作团队」账号。
-                </p>
+                <h2 className="text-[16px] font-semibold text-ink">{tr('memoryTitle')}</h2>
+                <p className="mt-1 text-[12.5px] text-ink-muted">{tr('memorySubtitle')}</p>
               </div>
 
               <div className="space-y-4 rounded-2xl border border-line bg-surface p-5 shadow-card">
                 <div>
                   <label className="mb-1.5 block text-[13px] font-semibold text-ink">
-                    手动聊天观察粒度（轨道 B）
+                    {tr('observerTitle')}
                   </label>
                   <div className="space-y-2">
                     {(
                       [
                         {
                           id: 'off',
-                          title: '关闭（仅记录派发任务 · 默认）',
-                          desc: '仅自动入账通过协调者、群聊与 MCP 派发的任务，不采集手动窗口聊天内容。'
+                          title: tr('observerOffTitle'),
+                          desc: tr('observerOffDesc')
                         },
                         {
                           id: 'title_only',
-                          title: '仅会话标题',
-                          desc: '手动聊天静默 15 秒后，仅在每日日记追加一条会话主题标题。'
+                          title: tr('observerTitleOnly'),
+                          desc: tr('observerTitleOnlyDesc')
                         },
                         {
                           id: 'summary',
-                          title: '完整轻量摘要',
-                          desc: '手动聊天静默 15 秒后，记录会话标题与最新一轮问答简要总结，增强协调者上下文感。'
+                          title: tr('observerSummary'),
+                          desc: tr('observerSummaryDesc')
                         }
                       ] as const
                     ).map((opt) => (
@@ -1636,7 +1836,7 @@ export function SettingsView() {
                     onChange={(e) => setAutoDailySummary(e.target.checked)}
                     className="accent-accent-600"
                   />
-                  每日首次启动时自动压缩生成前一日日记总结
+                  {tr('autoDailySummary')}
                 </label>
 
                 <div className="flex justify-end">
@@ -1650,25 +1850,25 @@ export function SettingsView() {
                           autoDailySummary
                         }
                       })
-                      pushToast({ tone: 'success', title: '记忆采集设置已保存' })
+                      pushToast({ tone: 'success', title: tr('memorySaved') })
                     }}
                     className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-600 px-4 py-1.5 text-[12.5px] font-medium text-accent-fg hover:bg-accent-700"
                   >
                     <Save className="size-3.5" />
-                    保存记忆设置
+                    {tr('saveMemory')}
                   </button>
                 </div>
               </div>
 
               {/* Theme Switcher */}
               <div className="space-y-3 rounded-2xl border border-line bg-surface p-5 shadow-card">
-                <h3 className="text-[13.5px] font-semibold text-ink">界面主题（macOS 石墨瓷白）</h3>
+                <h3 className="text-[13.5px] font-semibold text-ink">{tr('themeTitle')}</h3>
                 <div className="grid grid-cols-3 gap-2.5">
                   {(
                     [
-                      { id: 'light', label: '浅色瓷白（默认）', icon: Sun },
-                      { id: 'dark', label: '深色石墨', icon: Moon },
-                      { id: 'system', label: '跟随系统', icon: Palette }
+                      { id: 'light', label: tr('themeLight'), icon: Sun },
+                      { id: 'dark', label: tr('themeDark'), icon: Moon },
+                      { id: 'system', label: tr('themeSystem'), icon: Palette }
                     ] as Array<{ id: ThemeMode; label: string; icon: typeof Moon }>
                   ).map((item) => {
                     const Icon = item.icon
@@ -1692,6 +1892,154 @@ export function SettingsView() {
                   })}
                 </div>
               </div>
+
+              {/* Language Switcher */}
+              <div className="space-y-3 rounded-2xl border border-line bg-surface p-5 shadow-card">
+                <h3 className="text-[13.5px] font-semibold text-ink">{tr('languageTitle')}</h3>
+                <div className="grid grid-cols-4 gap-2.5">
+                  {LOCALE_OPTIONS.map((option) => {
+                    const active = settings.locale === option.id
+                    return (
+                      <button
+                        key={option.id}
+                        type="button"
+                        onClick={() => void updateAppSettings({ locale: option.id as LocaleCode })}
+                        className={cn(
+                          'press flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-[12.5px] font-medium transition-colors',
+                          active
+                            ? 'border-accent-500 bg-accent-50 text-accent-700 shadow-soft'
+                            : 'border-line bg-main text-ink-secondary hover:border-line-strong hover:text-ink'
+                        )}
+                      >
+                        {tr(option.labelKey)}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* Embedded page translation */}
+              <div className="space-y-4 rounded-2xl border border-line bg-surface p-5 shadow-card">
+                <div>
+                  <h3 className="text-[13.5px] font-semibold text-ink">
+                    {tr('translationTitle')}
+                  </h3>
+                  <p className="mt-1 text-[12px] leading-relaxed text-ink-muted">
+                    {tr('translationHint')}
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2.5">
+                  {(
+                    [
+                      { id: 'google', label: tr('translationGoogle') },
+                      { id: 'bing', label: tr('translationBing') },
+                      { id: 'custom', label: tr('translationCustom') }
+                    ] as Array<{ id: TranslationProvider; label: string }>
+                  ).map((item) => {
+                    const active = translationProvider === item.id
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setTranslationProvider(item.id)}
+                        className={cn(
+                          'press flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-[12.5px] font-medium transition-colors',
+                          active
+                            ? 'border-accent-500 bg-accent-50 text-accent-700 shadow-soft'
+                            : 'border-line bg-main text-ink-secondary hover:border-line-strong hover:text-ink'
+                        )}
+                      >
+                        {item.label}
+                      </button>
+                    )
+                  })}
+                </div>
+
+                {translationProvider === 'custom' && (
+                  <div className="space-y-3 rounded-xl border border-line bg-main/60 p-3.5">
+                    <label className="block space-y-1.5">
+                      <span className="text-[12px] font-medium text-ink-secondary">
+                        {tr('translationCustomUrl')}
+                      </span>
+                      <input
+                        value={translationCustomUrl}
+                        onChange={(e) => setTranslationCustomUrl(e.target.value)}
+                        placeholder="https://example.com/translate"
+                        className="w-full rounded-xl border border-line-strong bg-main px-3 py-2 text-[12.5px] text-ink shadow-hairline placeholder:text-ink-faint"
+                      />
+                    </label>
+                    <p className="text-[11.5px] leading-relaxed text-ink-muted">
+                      {tr('translationCustomHint')}
+                    </p>
+                    <label className="block space-y-1.5">
+                      <span className="text-[12px] font-medium text-ink-secondary">
+                        {tr('translationCustomKey')}
+                      </span>
+                      <input
+                        type="password"
+                        value={translationApiKeyInput}
+                        onChange={(e) => setTranslationApiKeyInput(e.target.value)}
+                        placeholder={
+                          translationConfig?.hasCustomApiKey
+                            ? tr('translationKeySavedPlaceholder')
+                            : tr('translationKeyPlaceholder')
+                        }
+                        className="w-full rounded-xl border border-line-strong bg-main px-3 py-2 text-[12.5px] text-ink shadow-hairline placeholder:text-ink-faint"
+                      />
+                    </label>
+                    {translationConfig?.hasCustomApiKey && (
+                      <button
+                        type="button"
+                        disabled={translationSaving}
+                        onClick={() => void handleClearTranslationKey()}
+                        className="press text-[11.5px] font-medium text-ink-muted hover:text-status-error-ink disabled:opacity-60"
+                      >
+                        {tr('translationClearKey')}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={translationSaving || translationTesting}
+                    onClick={() => void handleSaveTranslation()}
+                    className="press inline-flex h-9 items-center gap-1.5 rounded-xl bg-accent-600 px-4 text-[12.5px] font-medium text-accent-fg hover:bg-accent-700 disabled:opacity-60"
+                  >
+                    <Save className="size-3.5" />
+                    {translationSaving ? tr('translationSaving') : tr('translationSave')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={translationSaving || translationTesting}
+                    onClick={() => void handleTestTranslation()}
+                    className="press inline-flex h-9 items-center gap-1.5 rounded-xl border border-line-strong bg-surface px-4 text-[12.5px] font-medium text-ink shadow-soft hover:border-accent-300 hover:bg-hover disabled:opacity-60"
+                  >
+                    {translationTesting ? (
+                      <Loader2 className="loading-spin size-3.5" />
+                    ) : (
+                      <RefreshCw className="size-3.5" />
+                    )}
+                    {translationTesting ? tr('translationTesting') : tr('translationTest')}
+                  </button>
+                  {translationTestResult && (
+                    <span
+                      className={cn(
+                        'text-[12px]',
+                        translationTestResult.ok
+                          ? 'text-status-online-ink'
+                          : 'text-status-error-ink'
+                      )}
+                    >
+                      {translationTestResult.ok
+                        ? `${tr('translationTestOk')}${translationTestResult.sample ? ` · ${translationTestResult.sample}` : ''}`
+                        : translationTestResult.message}
+                    </span>
+                  )}
+                </div>
+              </div>
             </>
           )}
 
@@ -1699,8 +2047,8 @@ export function SettingsView() {
           {settingsTab === 'about' && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-ink">关于 MuseIsle Reborn</h2>
-                <p className="mt-1 text-[12.5px] text-ink-muted">版本信息、本版修复说明与获取更新。</p>
+                <h2 className="text-[16px] font-semibold text-ink">{tr('aboutTitle')}</h2>
+                <p className="mt-1 text-[12.5px] text-ink-muted">{tr('aboutSubtitle')}</p>
               </div>
 
               <div className="space-y-3 rounded-2xl border border-line bg-surface p-5 shadow-card">
@@ -1729,36 +2077,52 @@ export function SettingsView() {
               </div>
 
               <div className="space-y-3 rounded-2xl border border-line bg-surface p-5 shadow-card">
-                <h3 className="text-[13.5px] font-semibold text-ink">{APP_VERSION_LABEL} · 更新说明</h3>
-                <ul className="space-y-2.5">
-                  {APP_RELEASE_HIGHLIGHTS.map((item, index) => (
-                    <li key={item.title} className="flex gap-2.5 text-[12.5px] leading-relaxed">
-                      <span className="mt-[2px] grid size-[18px] shrink-0 place-items-center rounded-full bg-accent-50 text-[10.5px] font-semibold text-accent-700 tabular-nums">
-                        {index + 1}
-                      </span>
-                      <div>
-                        <span className="font-medium text-ink">{item.title}：</span>
-                        <span className="text-ink-secondary">{item.detail}</span>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
+                <button
+                  type="button"
+                  onClick={() => setReleaseNotesOpen((open) => !open)}
+                  aria-expanded={releaseNotesOpen}
+                  className="press flex w-full items-center justify-between gap-3 text-left"
+                >
+                  <span className="text-[13.5px] font-semibold text-ink">{APP_VERSION_LABEL} · 更新说明</span>
+                  <span className="inline-flex items-center gap-1 text-[11.5px] text-ink-muted">
+                    {releaseNotesOpen ? '收起' : '展开'}
+                    <ChevronDown
+                      className={cn('size-4 transition-transform', releaseNotesOpen && 'rotate-180')}
+                    />
+                  </span>
+                </button>
+                {releaseNotesOpen && (
+                  <ul className="space-y-2.5">
+                    {APP_RELEASE_HIGHLIGHTS.map((item, index) => (
+                      <li key={item.title} className="flex gap-2.5 text-[12.5px] leading-relaxed">
+                        <span className="mt-[2px] grid size-[18px] shrink-0 place-items-center rounded-full bg-accent-50 text-[10.5px] font-semibold text-accent-700 tabular-nums">
+                          {index + 1}
+                        </span>
+                        <div>
+                          <span className="font-medium text-ink">{item.title}：</span>
+                          <span className="text-ink-secondary">{item.detail}</span>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
 
               <div className="space-y-3 rounded-2xl border border-line bg-surface p-5 shadow-card">
                 <h3 className="text-[13.5px] font-semibold text-ink">获取更新</h3>
                 <p className="text-[12.5px] leading-relaxed text-ink-secondary">
-                  本项目仓库为 <span className="font-medium text-ink">{APP_REPO_LABEL}</span>。进入本页会自动检查项目仓库的最新 Release 并获取安装包下载地址，下方直链与国内镜像链接均由检查结果动态生成。
+                  本项目仓库为 <span className="font-medium text-ink">{APP_REPO_LABEL}</span>。进入本页会自动检查项目仓库的最新 Release。
                 </p>
                 <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
-                    onClick={() => setUpdateModalOpen(true)}
-                    title="在应用内弹窗检查更新并下载安装最新安装包"
-                    className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-600 px-3.5 py-2 text-[12.5px] font-medium text-accent-fg shadow-soft transition-colors hover:bg-accent-700"
+                    onClick={() => void runAboutCheck()}
+                    disabled={aboutChecking}
+                    title="检查项目仓库最新 Release"
+                    className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-600 px-3.5 py-2 text-[12.5px] font-medium text-accent-fg shadow-soft transition-colors hover:bg-accent-700 disabled:cursor-not-allowed disabled:opacity-60"
                   >
-                    <Download className="size-4" />
-                    下载最新安装包
+                    <RefreshCw className={cn('size-4', aboutChecking && 'animate-spin')} />
+                    {aboutChecking ? '检查中…' : '检查更新'}
                   </button>
                   <button
                     type="button"
@@ -1776,32 +2140,25 @@ export function SettingsView() {
                     <ExternalLink className="size-4" />
                     查看 Releases
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void runAboutCheck()}
-                    disabled={aboutChecking}
-                    className="press inline-flex items-center gap-1.5 rounded-xl border border-line bg-main px-3.5 py-2 text-[12.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    <RefreshCw className={cn('size-4', aboutChecking && 'animate-spin')} />
-                    {aboutChecking ? '检查中…' : '重新检查'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => aboutDownloadUrl && void copyText('about-download', aboutDownloadUrl)}
-                    disabled={!aboutDownloadUrl}
-                    className="press inline-flex items-center gap-1.5 rounded-xl border border-line bg-main px-3.5 py-2 text-[12.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {copiedKey === 'about-download' ? <Check className="size-4" /> : <Copy className="size-4" />}
-                    {copiedKey === 'about-download' ? '已复制' : '复制下载链接'}
-                  </button>
+                  {aboutCheck?.status === 'update_available' && (
+                    <button
+                      type="button"
+                      onClick={() => aboutDownloadUrl && void copyText('about-download', aboutDownloadUrl)}
+                      disabled={!aboutDownloadUrl}
+                      className="press inline-flex items-center gap-1.5 rounded-xl border border-line bg-main px-3.5 py-2 text-[12.5px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {copiedKey === 'about-download' ? <Check className="size-4" /> : <Copy className="size-4" />}
+                      {copiedKey === 'about-download' ? '已复制' : '复制下载链接'}
+                    </button>
+                  )}
                 </div>
                 <p className="text-[11.5px] text-ink-muted">
-                  「下载最新安装包」会在应用内弹出下载安装窗口：实时检查最新 Release、获取安装包链接，默认走国内镜像线路（失败自动切换下一条 / GitHub 官方兜底），显示下载进度，下载完成后可直接点「立即安装」启动安装程序。
+                  检查到新版本后，可在下方「最新版本检查」中下载安装包。
                 </p>
                 <div className="space-y-1.5 rounded-xl border border-line bg-main px-3.5 py-3">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-[12px] font-medium text-ink">最新版本检查</p>
-                    {aboutCheck?.latestVersion && !aboutChecking ? (
+                    {aboutCheck?.latestVersion && !aboutCheck.localNewer && !aboutChecking ? (
                       <span className="text-[11px] text-ink-muted">最新版本 {aboutCheck.latestVersion}</span>
                     ) : null}
                   </div>
@@ -1811,16 +2168,32 @@ export function SettingsView() {
                       正在检查项目仓库最新 Release 并获取下载链接…
                     </p>
                   ) : aboutCheck?.status === 'update_available' || aboutCheck?.status === 'up_to_date' ? (
-                    <div className="space-y-0.5 text-[11.5px] text-ink-secondary">
-                      <p>
-                        {aboutCheck.status === 'update_available'
-                          ? `发现新版本 ${aboutCheck.latestVersion ?? aboutCheck.tagName ?? ''}`
-                          : `已是最新版本${aboutCheck.latestVersion ? ` ${aboutCheck.latestVersion}` : ''}`}
-                      </p>
-                      <p className="break-all text-ink-muted">
-                        安装包：{aboutCheck.assetName ?? '未知'} · {formatAboutSize(aboutCheck.assetSize)}
-                      </p>
-                      {aboutCheck.message ? <p className="text-ink-muted">{aboutCheck.message}</p> : null}
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5 text-[11.5px] text-ink-secondary">
+                        <p>
+                          {aboutCheck.status === 'update_available'
+                            ? `发现新版本 ${aboutCheck.latestVersion ?? aboutCheck.tagName ?? ''}`
+                            : '当前为最新版本'}
+                        </p>
+                        {aboutCheck.status === 'update_available' && (
+                          <p className="break-all text-ink-muted">
+                            安装包：{aboutCheck.assetName ?? '未知'} · {formatAboutSize(aboutCheck.assetSize)}
+                          </p>
+                        )}
+                        {aboutCheck.status === 'update_available' && aboutCheck.message ? (
+                          <p className="text-ink-muted">{aboutCheck.message}</p>
+                        ) : null}
+                      </div>
+                      {aboutCheck.status === 'update_available' && (
+                        <button
+                          type="button"
+                          onClick={() => setUpdateModalOpen(true)}
+                          className="press inline-flex items-center gap-1.5 rounded-xl bg-accent-600 px-3.5 py-2 text-[12.5px] font-medium text-accent-fg shadow-soft transition-colors hover:bg-accent-700"
+                        >
+                          <Download className="size-4" />
+                          下载最新安装包
+                        </button>
+                      )}
                     </div>
                   ) : aboutCheck?.status === 'no_release' ? (
                     <p className="text-[11.5px] text-ink-muted">
@@ -1832,36 +2205,36 @@ export function SettingsView() {
                     <p className="text-[11.5px] text-ink-muted">尚未检查。</p>
                   )}
                 </div>
-                <div className="space-y-1.5 rounded-xl border border-line bg-main px-3.5 py-3">
-                  <p className="text-[12px] font-medium text-ink">国内镜像下载链接</p>
-                  {aboutMirrorLinks.length > 0 ? (
-                    aboutMirrorLinks.map((item) => (
-                      <div key={item.lineId} className="flex items-center justify-between gap-2 text-[11.5px] text-ink-muted">
-                        <span className="shrink-0 font-medium text-ink-secondary">{item.lineLabel}</span>
-                        <span className="min-w-0 flex-1 truncate" title={item.url}>{item.url}</span>
-                        <button
-                          type="button"
-                          onClick={() => void copyText(`mirror-${item.lineId}`, item.url)}
-                          className="press shrink-0 rounded-lg border border-line px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink"
-                        >
-                          {copiedKey === `mirror-${item.lineId}` ? '已复制' : '复制'}
-                        </button>
-                      </div>
-                    ))
-                  ) : (
-                    <p className="text-[11.5px] text-ink-muted">
-                      {aboutChecking
-                        ? '等待检查结果…'
-                        : '检查到可用安装包后，这里会显示由最新下载链接生成的国内镜像链接。'}
-                    </p>
-                  )}
-                </div>
+                {aboutCheck?.status === 'update_available' && aboutDownloadUrl && (
+                  <div className="space-y-1.5 rounded-xl border border-line bg-main px-3.5 py-3">
+                    <p className="text-[12px] font-medium text-ink">国内镜像下载链接</p>
+                    {aboutMirrorLinks.length > 0 ? (
+                      aboutMirrorLinks.map((item) => (
+                        <div key={item.lineId} className="flex items-center justify-between gap-2 text-[11.5px] text-ink-muted">
+                          <span className="shrink-0 font-medium text-ink-secondary">{item.lineLabel}</span>
+                          <span className="min-w-0 flex-1 truncate" title={item.url}>{item.url}</span>
+                          <button
+                            type="button"
+                            onClick={() => void copyText(`mirror-${item.lineId}`, item.url)}
+                            className="press shrink-0 rounded-lg border border-line px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink"
+                          >
+                            {copiedKey === `mirror-${item.lineId}` ? '已复制' : '复制'}
+                          </button>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-[11.5px] text-ink-muted">等待检查结果…</p>
+                    )}
+                  </div>
+                )}
                 <div className="space-y-1 text-[11.5px] text-ink-muted">
                   <p className="break-all">项目地址：{APP_REPO_URL}</p>
-                  <p className="break-all">
-                    最新安装包直链（GitHub 官方）：
-                    {aboutDownloadUrl ?? (aboutChecking ? '检查中…' : '未获取到（检查失败或尚未发布 Release）')}
-                  </p>
+                  {aboutCheck?.status === 'update_available' && (
+                    <p className="break-all">
+                      最新安装包直链（GitHub 官方）：
+                      {aboutDownloadUrl ?? '未获取到（检查失败或尚未发布 Release）'}
+                    </p>
+                  )}
                   <p className="break-all">更新发布页：{APP_RELEASES_URL}</p>
                   <p>
                     上游项目：
@@ -1879,6 +2252,20 @@ export function SettingsView() {
             </>
           )}
         </div>
+        </div>
+        {overlayScroll.visible && (
+          <div className="pointer-events-none absolute inset-y-1.5 right-1.5 z-10 w-1.5">
+            <div
+              aria-hidden="true"
+              onPointerDown={handleScrollbarPointerDown}
+              onPointerMove={handleScrollbarPointerMove}
+              onPointerUp={handleScrollbarPointerEnd}
+              onPointerCancel={handleScrollbarPointerEnd}
+              className="pointer-events-auto absolute left-0 w-full cursor-grab rounded-full bg-line-strong/85 transition-colors hover:bg-ink-muted/60 active:cursor-grabbing"
+              style={{ top: overlayScroll.top, height: overlayScroll.height }}
+            />
+          </div>
+        )}
       </div>
       <UpdateModal open={updateModalOpen} onClose={() => setUpdateModalOpen(false)} />
     </div>

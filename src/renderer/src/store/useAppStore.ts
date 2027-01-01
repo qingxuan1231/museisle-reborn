@@ -92,6 +92,10 @@ const DEFAULT_SETTINGS: AppSettings = {
     customUserAgent: 'MuseIsle/0.1 (Desktop)',
     customHeaders: {},
     proxyMode: 'system'
+  },
+  translation: {
+    provider: 'google',
+    customApiUrl: ''
   }
 }
 

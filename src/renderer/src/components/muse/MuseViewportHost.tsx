@@ -158,6 +158,7 @@ export function MuseViewportHost() {
   const pushToast = useAppStore((s) => s.pushToast)
 
   const viewportContainerRef = useRef<HTMLDivElement>(null)
+  const hideNativeRef = useRef(false)
   const [verifyingId, setVerifyingId] = useState<string | null>(null)
 
   const proxyMap = useMemo(() => {
@@ -213,6 +214,8 @@ export function MuseViewportHost() {
 
   const primaryId = primaryAccount?.id ?? null
   const secondaryId = secondaryAccount?.id ?? null
+  // Fresh value for interval callbacks so a tick cannot race an overlay open.
+  hideNativeRef.current = hideNative
   const primaryActivationKey = primaryAccount
     ? `${primaryAccount.id}|${primaryAccount.proxySlotId ?? ''}|${primaryAccount.strictProxyOnly}|${primaryAccount.visibility}|${primaryAccount.health}|${primaryAccount.fingerprint.timezone}|${primaryAccount.fingerprint.locale}`
     : ''
@@ -268,6 +271,57 @@ export function MuseViewportHost() {
   useEffect(() => {
     void syncLayout(true)
   }, [syncLayout])
+
+  // Self-heal: while a pane should be visible and is already idle/streaming, periodically ask
+  // main to ensure its native view is attached, visible and positioned. This recovers from a
+  // hidden view after overlay/menu transitions, stale bounds or a renderer/main visibility race
+  // without reloading or resetting the healthy page.
+  useEffect(() => {
+    if (hideNative || activeRoute !== 'muse' || !primaryId) return
+    const timer = window.setInterval(() => {
+      if (hideNativeRef.current) return
+      const api = getMuseIsleApi()
+      const container = viewportContainerRef.current
+      if (!api || !container) return
+      const snapshot = useAppStore.getState().runtimeStatus
+      if (!snapshot) return
+      const rect = container.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) return
+      const splitActive = Boolean(splitViewEnabled && secondaryId)
+      const bounds = computeSplitBounds(rect, splitActive, 1)
+      const panes: Array<{
+        id: string | null
+        blocked: boolean
+        slot: 'primary' | 'secondary'
+        target?: { x: number; y: number; width: number; height: number }
+      }> = [
+        { id: primaryId, blocked: primaryBlocked, slot: 'primary', target: bounds.primary },
+        ...(splitActive && secondaryId
+          ? [{ id: secondaryId, blocked: secondaryBlocked, slot: 'secondary' as const, target: bounds.secondary }]
+          : [])
+      ]
+      for (const pane of panes) {
+        if (!pane.id || pane.blocked || !pane.target) continue
+        const runtime = snapshot.accounts[pane.id]
+        if (!runtime) continue
+        const visibleState =
+          runtime.liveState === 'idle' ||
+          runtime.liveState === 'streaming' ||
+          runtime.liveState === 'waiting_approval'
+        if (!visibleState) continue
+        void api.views.ensureVisible(pane.id, pane.target, pane.slot).catch(() => undefined)
+      }
+    }, 1500)
+    return () => window.clearInterval(timer)
+  }, [
+    hideNative,
+    activeRoute,
+    primaryId,
+    secondaryId,
+    splitViewEnabled,
+    primaryBlocked,
+    secondaryBlocked
+  ])
 
   // Track exact bounding rect via ResizeObserver & window resize
   useEffect(() => {

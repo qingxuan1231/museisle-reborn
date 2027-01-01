@@ -31,6 +31,7 @@ import type {
   SplitViewLayout,
   TaskRecord,
   ThemeMode,
+  TranslationConfigUpdateInput,
   UpdateAccountInput,
   ViewBounds
 } from '@shared/types'
@@ -48,6 +49,7 @@ import type { RoomEngine } from '../rooms/roomEngine'
 import type { AppStore } from '../store/appStore'
 import type { SecretStore } from '../store/secretStore'
 import type { AppUpdateService } from '../updater/updateService'
+import { TranslationManager } from '../translation/translationManager'
 
 export interface IpcHandlerDependencies {
   appStore: AppStore
@@ -152,7 +154,7 @@ async function probeAndPersistSlot(
     return { ok: false, error, checkedAt }
   }
 
-  const result = await probeProxyUrl(proxyUrl, { relayProxyUrl })
+  const result = await probeProxyUrl(proxyUrl, { relayProxyUrl, freshConnection: true })
   const assignedIds = getSlotAssignedAccountIds(slot)
   const patch: Parameters<AppStore['updateProxySlot']>[1] = {
     lastCheckedAt: result.checkedAt,
@@ -237,6 +239,8 @@ export function registerIpcHandlers(deps: IpcHandlerDependencies): () => void {
     emitMcpStatusChanged,
     onThemeChanged
   } = deps
+
+  const translationManager = new TranslationManager({ runtime, store: appStore, secretStore })
 
   const registeredHandleChannels: string[] = []
   const handle = <Args extends unknown[], R>(
@@ -364,17 +368,35 @@ export function registerIpcHandlers(deps: IpcHandlerDependencies): () => void {
       throw new Error(`Account not found: ${accountId}`)
     }
     if (!avatarService) {
-      return { found: false, updated: false, account }
+      return { found: false, updated: false, account, reason: 'avatar_service_unavailable' }
     }
-    const wc = runtime.getAccountWebContents(accountId)
+    const wc = await runtime.ensureAccountViewForAvatarSync(accountId)
     if (!wc || wc.isDestroyed()) {
-      return { found: false, updated: false, account }
+      return { found: false, updated: false, account, reason: 'view_unavailable' }
     }
-    const result = await avatarService.syncFromWebContents(accountId, wc, { force: true })
+
+    // The account page may still be loading after account switch or background prepare; wait a
+    // short moment and retry extraction so a manual refresh succeeds once Muse's avatar mounts.
+    let result = await avatarService.syncFromWebContents(accountId, wc, { force: true })
+    for (let attempt = 0; !result.found && attempt < 10; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      const current = runtime.getAccountWebContents(accountId)
+      if (!current || current.isDestroyed()) break
+      try {
+        const currentUrl = current.getURL()
+        if (!currentUrl.startsWith('https://muse.ai') && !currentUrl.startsWith('http://muse.ai')) {
+          continue
+        }
+      } catch {
+        continue
+      }
+      result = await avatarService.syncFromWebContents(accountId, current, { force: true })
+    }
     return {
       found: result.found,
       updated: result.updated,
-      account: result.account ?? account
+      account: result.account ?? account,
+      reason: result.reason
     }
   })
 
@@ -616,6 +638,28 @@ export function registerIpcHandlers(deps: IpcHandlerDependencies): () => void {
   })
 
   handle(IPC_CHANNELS.views.getRuntimeStatus, () => getRuntimeStatus())
+
+  handle(IPC_CHANNELS.views.setTranslation, (_event, accountId: string, enabled: boolean) =>
+    translationManager.setTranslation(accountId, enabled)
+  )
+  handle(IPC_CHANNELS.views.getTranslationStates, () =>
+    translationManager.getTranslationStates()
+  )
+  handle(
+    IPC_CHANNELS.views.ensureVisible,
+    async (_event, accountId: string, bounds: ViewBounds, slot?: 'primary' | 'secondary') => {
+      await runtime.ensureAccountVisible(accountId, bounds, slot)
+    }
+  )
+
+  // ---------------------------------------------------------------------------
+  // Embedded Muse page translation
+  // ---------------------------------------------------------------------------
+  handle(IPC_CHANNELS.translation.getConfig, () => translationManager.getConfig())
+  handle(IPC_CHANNELS.translation.updateConfig, (_event, patch: TranslationConfigUpdateInput) =>
+    translationManager.updateConfig(patch)
+  )
+  handle(IPC_CHANNELS.translation.test, () => translationManager.test())
 
   // ---------------------------------------------------------------------------
   // Orchestrator
@@ -935,6 +979,7 @@ export function registerIpcHandlers(deps: IpcHandlerDependencies): () => void {
   })
 
   return () => {
+    translationManager.dispose()
     for (const channel of registeredHandleChannels) {
       ipcMain.removeHandler(channel)
     }

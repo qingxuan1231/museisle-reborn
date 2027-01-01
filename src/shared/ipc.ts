@@ -26,6 +26,9 @@ import type {
   SplitViewLayout,
   SystemProxyDetectionResult,
   TaskRecord,
+  TranslationConfigUpdateInput,
+  TranslationConfigView,
+  TranslationTestResult,
   UpdateAccountInput,
   ViewBounds
 } from './types'
@@ -68,7 +71,15 @@ export const IPC_CHANNELS = {
     openDevTools: 'museisle:views:open-devtools',
     navigate: 'museisle:views:navigate',
     destroy: 'museisle:views:destroy',
-    getRuntimeStatus: 'museisle:views:runtime-status'
+    getRuntimeStatus: 'museisle:views:runtime-status',
+    setTranslation: 'museisle:views:set-translation',
+    getTranslationStates: 'museisle:views:get-translation-states',
+    ensureVisible: 'museisle:views:ensure-visible'
+  },
+  translation: {
+    getConfig: 'museisle:translation:get-config',
+    updateConfig: 'museisle:translation:update-config',
+    test: 'museisle:translation:test'
   },
   orchestrator: {
     getConfig: 'museisle:orchestrator:get-config',
@@ -124,6 +135,10 @@ export const IPC_CHANNELS = {
     updateDownload: 'museisle:app:update-download',
     updateInstall: 'museisle:app:update-install',
     updateCancel: 'museisle:app:update-cancel'
+  },
+  ui: {
+    tooltipShow: 'museisle:ui:tooltip-show',
+    tooltipHide: 'museisle:ui:tooltip-hide'
   },
   events: {
     runtimeUpdated: 'museisle:event:runtime-updated',
@@ -196,6 +211,8 @@ export interface UpdateCheckResult {
   status: UpdateCheckStatus
   currentVersion: string
   latestVersion?: string
+  /** True when the local build is newer than the latest GitHub Release (no downgrade offered). */
+  localNewer?: boolean
   tagName?: string
   releaseName?: string
   releaseNotes?: string
@@ -249,6 +266,21 @@ export interface AccountDownloadProgress {
   updatedAt: number
 }
 
+export interface TooltipPayload {
+  text: string
+  anchor: {
+    left: number
+    top: number
+    width: number
+    height: number
+  }
+  colors: {
+    background: string
+    border: string
+    color: string
+  }
+}
+
 export interface MuseIsleApi {
   platform: string
   versions: {
@@ -269,6 +301,11 @@ export interface MuseIsleApi {
     updateInstall: (filePath: string) => Promise<UpdateInstallResult>
     updateCancel: () => Promise<void>
   }
+  /** Styled hover tooltip rendered in an always-on-top transparent window. */
+  ui: {
+    tooltipShow: (payload: TooltipPayload) => void
+    tooltipHide: () => void
+  }
   accounts: {
     list: () => Promise<MuseAccount[]>
     create: (input: CreateAccountInput) => Promise<MuseAccount>
@@ -286,6 +323,7 @@ export interface MuseIsleApi {
       updated: boolean
       found: boolean
       account?: MuseAccount
+      reason?: string
     }>
     clearAvatar: (accountId: string) => Promise<MuseAccount>
     /** Persist a manual sidebar order for one visibility group; returns all accounts. */
@@ -316,6 +354,14 @@ export interface MuseIsleApi {
     navigate: (accountId: string, url: string) => Promise<void>
     destroy: (accountId: string) => Promise<void>
     getRuntimeStatus: () => Promise<RuntimeStatusSnapshot>
+    setTranslation: (accountId: string, enabled: boolean) => Promise<boolean>
+    getTranslationStates: () => Promise<Record<string, boolean>>
+    ensureVisible: (accountId: string, bounds: ViewBounds, slot?: 'primary' | 'secondary') => Promise<void>
+  }
+  translation: {
+    getConfig: () => Promise<TranslationConfigView>
+    updateConfig: (patch: TranslationConfigUpdateInput) => Promise<TranslationConfigView>
+    test: () => Promise<TranslationTestResult>
   }
   orchestrator: {
     getConfig: () => Promise<OrchestratorConfig>

@@ -29,6 +29,8 @@ export interface DownloadItemLike {
   getReceivedBytes(): number
   getState(): string
   getSavePath(): string
+  getURL?(): string
+  getMimeType?(): string
   cancel?(): void
   on(event: string, listener: (...args: unknown[]) => void): void
   once(event: string, listener: (...args: unknown[]) => void): void
@@ -51,12 +53,38 @@ export interface SessionLike extends SessionHeaderGuardTarget {
     listener: (event: unknown, item: DownloadItemLike, webContents: unknown) => void
   ): void
   downloadURL?(url: string): void
+  fetch?(
+    input: string,
+    init?: {
+      method?: string
+      headers?: Record<string, string>
+      body?: string
+      signal?: AbortSignal
+    }
+  ): Promise<{
+    ok: boolean
+    status: number
+    text(): Promise<string>
+    json(): Promise<unknown>
+  }>
+}
+
+export interface CapturedImageLike {
+  getSize(): { width: number; height: number }
+  toBitmap(): Buffer
+  isEmpty?(): boolean
 }
 
 export interface WebContentsLike {
   id: number
   debugger: CdpDebuggerLike
   isDestroyed(): boolean
+  /** Whether the renderer process has crashed (Electron WebContents.isCrashed). */
+  isCrashed?(): boolean
+  /** Capture current visible frame for white-screen detection. */
+  capturePage?(): Promise<CapturedImageLike>
+  /** Schedule a full repaint after the view is reattached/shown. */
+  invalidate?(): void
   loadURL(url: string): Promise<void>
   reload(): void
   getURL(): string
@@ -78,11 +106,18 @@ export interface WebContentsLike {
 export interface WebContentsViewLike {
   webContents: WebContentsLike
   setBounds(bounds: ViewBounds): void
+  getBounds?(): ViewBounds
   setVisible?(visible: boolean): void
+  /** Set the native view background so loading/blank pages follow the app theme. */
+  setBackgroundColor?(color: string): void
 }
 
 export interface BrowserWindowLike {
   isDestroyed(): boolean
+  /** Optional window state helpers used to avoid capturePage false positives in background. */
+  isMinimized?(): boolean
+  isVisible?(): boolean
+  isFocused?(): boolean
   contentView: {
     addChildView(view: WebContentsViewLike): void
     removeChildView(view: WebContentsViewLike): void
@@ -103,6 +138,13 @@ export interface AccountRuntimeProvider {
   setBounds(bounds: { primary?: ViewBounds; secondary?: ViewBounds }): void
 
   hideAll(): Promise<void>
+
+  /** Lightweight self-heal: ensure a view exists, is attached, visible and has current bounds. */
+  ensureAccountVisible(
+    accountId: string,
+    bounds: ViewBounds,
+    slot?: 'primary' | 'secondary'
+  ): Promise<void>
 
   setSplitLayout(layout: SplitViewLayout): Promise<SplitViewLayout>
 

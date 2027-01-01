@@ -15,7 +15,7 @@ import { performance } from 'node:perf_hooks'
 import { detectExitIpCollision, type ExitIpRecord } from '@shared/proxyPool'
 import { isLoopbackProxyUrl, resolveChainedRelayUrl } from '@shared/proxyUrl'
 import type { ExitIpCollisionCheck, MuseAccount, ProxyProbeResult } from '@shared/types'
-import { directFetch, proxyFetch } from './proxyTransport'
+import { closeProxyDispatchersFor, directFetch, proxyFetch } from './proxyTransport'
 
 const DEFAULT_PROBE_URLS = [
   'https://www.cloudflare.com/cdn-cgi/trace',
@@ -38,6 +38,8 @@ export interface ProxyProbeOptions {
   relayProxyUrl?: string
   /** Bypass OS/Electron system proxy when `proxyUrl` is `undefined`. */
   bypassSystemProxy?: boolean
+  /** Drop cached keep-alive proxy sockets before probing so the exit IP is freshly fetched. */
+  freshConnection?: boolean
   /** Optional custom fetch implementation for tests. */
   fetchImpl?: (proxyUrl: string | undefined, url: string, init?: RequestInit) => Promise<Response>
 }
@@ -189,6 +191,9 @@ export async function probeProxyUrl(
   const timeoutMs = Math.max(500, Math.min(30_000, opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS))
   const effectiveRelay = proxyUrl ? resolveChainedRelayUrl(proxyUrl, opts?.relayProxyUrl) : undefined
   const relayActive = Boolean(effectiveRelay)
+  if (opts?.freshConnection && proxyUrl && !opts.fetchImpl) {
+    await closeProxyDispatchersFor(proxyUrl).catch(() => undefined)
+  }
   const fetcher =
     opts?.fetchImpl ??
     ((url: string | undefined, target: string, init?: RequestInit) => {
@@ -347,6 +352,7 @@ export async function verifyAccountEgress(
 
   const mergedProbeOptions: ProxyProbeOptions = {
     ...params.probeOptions,
+    freshConnection: params.probeOptions?.freshConnection ?? true,
     relayProxyUrl: params.relayProxyUrl ?? params.probeOptions?.relayProxyUrl
   }
 
